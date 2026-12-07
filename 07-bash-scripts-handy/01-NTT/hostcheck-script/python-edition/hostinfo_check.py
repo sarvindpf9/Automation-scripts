@@ -87,6 +87,72 @@ class OperatingSystem:
     package_family: str
 
 
+@dataclass(frozen=True)
+class NvmeControllerPath:
+    """One controller path reported by ``nvme list-subsys``."""
+
+    controller: str
+    transport: str
+    address: str
+    state: str
+    ana_state: str
+
+
+def parse_nvme_controller_paths(output: str) -> list[NvmeControllerPath]:
+    """Parse controller, transport, address, state, and ANA state from nvme-cli."""
+
+    paths: list[NvmeControllerPath] = []
+    pattern = re.compile(
+        r"^\s*\+?-?\s*(?P<controller>nvme\d+)\s+"
+        r"(?P<transport>\S+)\s+(?P<details>.*?)\s+"
+        r"(?P<state>live|connecting|deleting|resetting|new)"
+        r"(?:\s+(?P<ana_state>optimized|non-optimized|inaccessible|"
+        r"persistent-loss|change))?\s*$",
+        re.IGNORECASE,
+    )
+    for line in output.splitlines():
+        match = pattern.match(line.replace("\\", "").strip())
+        if match is None:
+            continue
+        paths.append(
+            NvmeControllerPath(
+                controller=match.group("controller"),
+                transport=match.group("transport").casefold(),
+                address=match.group("details").strip(),
+                state=match.group("state").casefold(),
+                ana_state=(match.group("ana_state") or "not-reported").casefold(),
+            )
+        )
+    return paths
+
+
+def nvme_path_health(paths: Sequence[NvmeControllerPath]) -> tuple[str, str]:
+    """Return report status and a compact health summary for NVMe paths."""
+
+    if not paths:
+        return "WARN", "transport and controller paths were not reported"
+    healthy_ana_states = {"optimized", "non-optimized", "not-reported"}
+    live_paths = [path for path in paths if path.state == "live"]
+    healthy_paths = [
+        path for path in live_paths if path.ana_state in healthy_ana_states
+    ]
+    transports = ", ".join(sorted({path.transport for path in paths}))
+    if len(healthy_paths) == len(paths):
+        status = "OK"
+    elif healthy_paths:
+        status = "WARN"
+    else:
+        status = "FAIL"
+    return (
+        status,
+        f"transport: {transports}; healthy paths: {len(healthy_paths)}/"
+        f"{len(paths)}; controllers: "
+        + ", ".join(
+            f"{path.controller}={path.state}/{path.ana_state}" for path in paths
+        ),
+    )
+
+
 def run_command(
     args: Sequence[str],
     *,
@@ -1328,13 +1394,32 @@ def check_nvme_configuration() -> list[CheckResult]:
         )
     )
 
-    required_modules = (
-        "nvme_tcp",
-        "nvme_fabrics",
-        "nvme_keyring",
-        "nvme_core",
-        "nvme_auth",
+    subsystem = run_command(["nvme", "list-subsys"])
+    controller_paths = (
+        parse_nvme_controller_paths(subsystem.stdout)
+        if subsystem.returncode == 0
+        else []
     )
+    detected_transports = sorted({path.transport for path in controller_paths})
+    rows.append(
+        result(
+            "NVMe transports",
+            "OK" if detected_transports else "INFO",
+            ", ".join(detected_transports)
+            if detected_transports
+            else "no active NVMe-oF transport detected",
+        )
+    )
+
+    transport_modules = {"tcp": "nvme_tcp", "fc": "nvme_fc"}
+    required_modules = ["nvme_fabrics", "nvme_core"]
+    required_modules.extend(
+        transport_modules[transport]
+        for transport in detected_transports
+        if transport in transport_modules
+    )
+    if "tcp" in detected_transports:
+        required_modules.extend(("nvme_keyring", "nvme_auth"))
     for module_name in required_modules:
         module_path = Path("/sys/module") / module_name
         loaded = module_path.is_dir()
@@ -1346,7 +1431,16 @@ def check_nvme_configuration() -> list[CheckResult]:
             )
         )
 
-    persistent_modules = ("nvme_tcp", "nvme_fabrics")
+    persistent_modules = tuple(
+        dict.fromkeys(
+            ["nvme_fabrics"]
+            + [
+                transport_modules[transport]
+                for transport in detected_transports
+                if transport in transport_modules
+            ]
+        )
+    )
     config_directories = (Path("/etc/modprobe.d"), Path("/etc/modules-load.d"))
     matches: dict[str, list[str]] = {name: [] for name in persistent_modules}
     for directory in config_directories:
@@ -2600,7 +2694,11 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
                 re.findall(r"^\s*hostnqn\s*=\s*(\S+)", subsystem.stdout, re.MULTILINE)
             )
             hostnqn_matches = hostnqn in subsystem_hostnqns
-            status = "OK" if hostnqn_matches else "WARN"
+            controller_paths = parse_nvme_controller_paths(subsystem.stdout)
+            path_status, path_detail = nvme_path_health(controller_paths)
+            status = path_status if hostnqn_matches else "WARN"
+            if path_status == "FAIL":
+                status = "FAIL"
             match_detail = (
                 f"hostnqn matches {hostnqn_path}"
                 if hostnqn_matches
@@ -2610,7 +2708,8 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
                 result(
                     identity,
                     status,
-                    f"device: {device}; {match_detail}\n{subsystem.stdout}",
+                    f"device: {device}; {match_detail}; {path_detail}\n"
+                    f"{subsystem.stdout}",
                 )
             )
 
@@ -2873,6 +2972,123 @@ def check_irq_placement() -> list[CheckResult]:
     return rows
 
 
+def used_network_interface_names() -> set[str] | None:
+    """Return interfaces used by the host via IP address, bond, or VLAN.
+
+    Returns None when interface state cannot be read, so callers do not
+    misreport every NIC as unused.
+    """
+
+    query = run_command(["ip", "-j", "-d", "addr", "show"])
+    if query.returncode != 0:
+        return None
+    try:
+        links = json.loads(query.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(links, list):
+        return None
+
+    kinds = {
+        link.get("ifname"): (link.get("linkinfo") or {}).get("info_kind")
+        for link in links
+    }
+    used: set[str] = set()
+    for link in links:
+        name = link.get("ifname")
+        if not name:
+            continue
+        # Link-local IPv6 is auto-assigned to any up NIC, so it is not "in use".
+        if any(
+            address.get("scope") != "link" for address in link.get("addr_info", [])
+        ):
+            used.add(name)
+        if kinds.get(link.get("master")) == "bond":
+            used.add(name)
+        if kinds.get(name) == "vlan" and link.get("link"):
+            used.add(link["link"])
+    return used
+
+
+def check_unused_nic_pci_devices(
+    pci_directory: Path = Path("/sys/bus/pci/devices"),
+) -> CheckResult:
+    """List lspci details and NUMA node of NICs not used for IP, bond, or VLAN."""
+
+    name = "Unused NIC PCI devices"
+    used = used_network_interface_names()
+    if used is None:
+        return result(name, "WARN", "unable to read interface state with ip")
+
+    if not pci_directory.is_dir():
+        return result(name, "WARN", f"{pci_directory} not found")
+
+    details = []
+    for device in sorted(pci_directory.iterdir()):
+        # PCI base class 0x02 is a network controller.
+        if not (read_text(device / "class") or "").strip().startswith("0x02"):
+            continue
+        # SR-IOV virtual functions are managed via their parent, so skip them.
+        if (device / "physfn").exists():
+            continue
+        net_directory = device / "net"
+        interfaces = (
+            {entry.name for entry in net_directory.iterdir()}
+            if net_directory.is_dir()
+            else set()
+        )
+        if interfaces & used:
+            continue
+        pci = run_command(["lspci", "-nnks", device.name])
+        numa_node = (read_text(device / "numa_node") or "").strip() or "unknown"
+        interface_names = ", ".join(sorted(interfaces)) or "not visible to host"
+        details.append(
+            f"{pci.stdout or f'unable to query {device.name} with lspci'}\n"
+            f"\tInterface name: {interface_names}\n"
+            f"\tNUMA node: {numa_node}"
+        )
+
+    if not details:
+        return result(name, "INFO", "no unused NIC PCI devices found")
+    return result(name, "INFO", "\n\n".join(details))
+
+
+BMC_VIDEO_VENDOR_IDS = {"0x1a03", "0x102b"}
+
+
+def check_gpu_pci_devices(
+    pci_directory: Path = Path("/sys/bus/pci/devices"),
+) -> CheckResult:
+    """List lspci details and NUMA node of GPUs (PCI base class 0x03)."""
+
+    name = "GPU PCI devices"
+    if not pci_directory.is_dir():
+        return result(name, "WARN", f"{pci_directory} not found")
+
+    details = []
+    for device in sorted(pci_directory.iterdir()):
+        pci_class = (read_text(device / "class") or "").strip()
+        if not pci_class.startswith("0x03"):
+            continue
+        # Onboard BMC video chips (ASPEED, Matrox) are not usable GPU resources.
+        vendor = (read_text(device / "vendor") or "").strip().lower()
+        if vendor in BMC_VIDEO_VENDOR_IDS and not pci_class.startswith("0x0302"):
+            continue
+        # SR-IOV virtual functions are managed via their parent, so skip them.
+        if (device / "physfn").exists():
+            continue
+        pci = run_command(["lspci", "-nnks", device.name])
+        numa_node = (read_text(device / "numa_node") or "").strip() or "unknown"
+        details.append(
+            f"{pci.stdout or f'unable to query {device.name} with lspci'}\n"
+            f"\tNUMA node: {numa_node}"
+        )
+
+    if not details:
+        return result(name, "INFO", "no GPU PCI devices found")
+    return result(name, "INFO", "\n\n".join(details))
+
+
 def check_nic_passthrough() -> list[CheckResult]:
     """Check IOMMU groups, persistent VFIO overrides, and vfio_pci."""
 
@@ -2978,11 +3194,26 @@ def conditional_resource_isolation_reports() -> list[tuple[str, list[CheckResult
         )
     else:
         skipped = "no dedicated CPU or memory configuration setting found"
+        # The kernel command line is shown so the absence of isolation
+        # parameters can be verified against what the host actually booted with.
+        reports.append(
+            (
+                "KERNEL COMMAND LINE",
+                [
+                    result(
+                        "Resource isolation settings",
+                        "INFO",
+                        "no cpu/mem resource isolation configuration "
+                        "applied/found",
+                    ),
+                    result("Kernel command line", "INFO", cmdline or "unreadable"),
+                ],
+            )
+        )
         reports.extend(
             [
                 (title, [result("Resource isolation settings", "INFO", skipped)])
                 for title in (
-                    "KERNEL COMMAND LINE",
                     "CPU ISOLATION",
                     "CURRENT HUGEPAGE ALLOCATION",
                     "IRQ PLACEMENT",
@@ -3013,11 +3244,28 @@ def conditional_resource_isolation_reports() -> list[tuple[str, list[CheckResult
     return reports
 
 
-def resource_isolation_reports() -> list[tuple[str, list[CheckResult]]]:
-    """Return the complete standalone resource-isolation report."""
+def passthrough_resources_report() -> tuple[str, list[CheckResult]]:
+    """Return unused NIC and GPU PCI devices available for passthrough."""
+
+    return (
+        "PASSTHROUGH RESOURCES",
+        [check_unused_nic_pci_devices(), check_gpu_pci_devices()],
+    )
+
+
+def resource_isolation_reports(
+    *, include_passthrough_resources: bool = True
+) -> list[tuple[str, list[CheckResult]]]:
+    """Return the complete standalone resource-isolation report.
+
+    The full run already prints PASSTHROUGH RESOURCES from storage_reports(),
+    so it passes include_passthrough_resources=False to avoid a duplicate.
+    """
 
     reports = [("VIRTUALIZATION AND KVM", check_cpu_virtualization())]
     reports.extend(conditional_resource_isolation_reports())
+    if include_passthrough_resources:
+        reports.append(passthrough_resources_report())
     reports.append(
         (
             "NOVA CPU AND PASSTHROUGH CONFIGURATION",
@@ -3799,6 +4047,7 @@ def storage_reports(
     reports = [
         ("ISCSI INITIATOR", check_iscsi_initiator()),
         ("FC PORTS", check_fc_ports()),
+        passthrough_resources_report(),
         ("ISCSID CONF", check_iscsid_conf()),
         ("MULTIPATH BLACKLIST", check_multipath_blacklist()),
         ("LVM FILTERS", check_lvm_filters()),
@@ -3913,7 +4162,9 @@ def run_selected_checks(
         ]
     )
     if run_all_optional:
-        reports.extend(resource_isolation_reports())
+        reports.extend(
+            resource_isolation_reports(include_passthrough_resources=False)
+        )
     else:
         reports.extend(conditional_resource_isolation_reports())
     return reports

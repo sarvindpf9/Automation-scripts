@@ -27,13 +27,14 @@ Python edition of the local Platform9 host health-check utility.
 2. Runs the full host-check suite, every non-parameterized check, the core storage-only report, selected standalone storage checks, or a single VM check.
 3. Displays each result as `OK`, `WARN`, `FAIL`, `INFO`, or `ERROR` in a Rich terminal table.
 4. Prints `/etc/hosts` and `/etc/fstab`, reports an unset LVM `filter`/`global_filter` as a warning, and checks the Open vSwitch/OVN packages or command providers required by the host checks.
-5. Detects dedicated CPU or hugepage parameters in `/proc/cmdline` and conditionally runs the kernel command-line, CPU-isolation, hugepage-allocation, and IRQ-placement checks. When no matching parameter exists, each section reports that no dedicated CPU or memory configuration was found.
+5. Detects dedicated CPU or hugepage parameters in `/proc/cmdline` and conditionally runs the kernel command-line, CPU-isolation, hugepage-allocation, and IRQ-placement checks. When no matching parameter exists, `KERNEL COMMAND LINE` shows the message `no cpu/mem resource isolation configuration applied/found` plus a second row with the host's current kernel command line, and the other sections report that no dedicated CPU or memory configuration was found.
 6. Runs the NIC-passthrough checks when `vfio_pci` is loaded; otherwise, the section reports that no NIC passthrough settings are configured.
-7. Optionally creates timestamped plain-text, PDF, and JSON reports containing the same sections displayed in the terminal.
-8. Validates the NVMe CLI, required runtime and persistent kernel modules, native multipath, host identity files, and the NVMe subsystems attached to running VMs.
-9. Checks the filesystems backing active PF9 Glance and Cinder services, including minimum capacity and persistent `/etc/fstab` entries for NFS mounts.
-10. Validates PF9 Nova, Cinder, and Glance override-file ownership and reports required Glance Cinder-store parameters without exposing configured secret values.
-11. Optionally queries Platform9 control-plane APIs for blueprint storage backends, hostconfig network labels, and matching Neutron provider networks grouped by unique network label. With `--hosts`, it also maps hosts to hostconfig profiles and clusters.
+7. Prints a `PASSTHROUGH RESOURCES` section directly after `FC PORTS`. It lists unused NICs (no IP address, bond or VLAN use; SR-IOV VFs skipped) and GPUs (BMC video chips skipped) as `lspci -nnks` blocks with interface names (NICs only) and the NUMA node. In `--resource-isolate-settings` it prints after `NIC PASSTHROUGH CONFIGURATION`.
+8. Optionally creates timestamped plain-text, PDF, and JSON reports containing the same sections displayed in the terminal.
+9. Validates the NVMe CLI, required runtime and persistent kernel modules, native multipath, host identity files, and the NVMe subsystems attached to running VMs.
+10. Checks the filesystems backing active PF9 Glance and Cinder services, including minimum capacity and persistent `/etc/fstab` entries for NFS mounts.
+11. Validates PF9 Nova, Cinder, and Glance override-file ownership and reports required Glance Cinder-store parameters without exposing configured secret values.
+12. Optionally queries Platform9 control-plane APIs for blueprint storage backends, hostconfig network labels, and matching Neutron provider networks grouped by unique network label. With `--hosts`, it also maps hosts to hostconfig profiles and clusters.
 
 ### Ubuntu setup
 
@@ -246,10 +247,10 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 | `--glance-mount-dir <DIRECTORY>` | No | Sets the Glance mount directory. The default is `/var/opt/imagelibrary`. |
 | `--uuid <VM_UUID>` | No | Runs the single-VM libvirt and multipath check when no standalone storage selector is present. |
 | `--virsh` | No | Hidden compatibility flag accepted by the parser. It does not alter check selection or report content. |
-| `--resource-isolate-settings` | No | Runs only the CPU, hugepage, IRQ, KVM, NIC-passthrough, and Nova resource-isolation report. |
+| `--resource-isolate-settings` | No | Runs only the CPU, hugepage, IRQ, KVM, NIC-passthrough, passthrough-resources, and Nova resource-isolation report. |
 | `--all-optional` | No | Runs all optional storage checks, including the per-VM NVMe attachment check, and the complete resource-isolation report, excluding the passwordless-sudo listing. |
 | `--run-all` | No | Runs every non-parameterized check: the default suite, passwordless-sudo listing, standalone storage checks, and complete resource-isolation report. It overrides `--storage-check` and `--resource-isolate-settings`; if `--uuid` is also supplied, that VM check is included. |
-| `--storage-check` | No | Runs only `NVME CONFIGURATION`, `ISCSI INITIATOR`, `FC PORTS`, `ISCSID CONF`, `MULTIPATH BLACKLIST`, and `LVM FILTERS`. |
+| `--storage-check` | No | Runs only `NVME CONFIGURATION`, `ISCSI INITIATOR`, `FC PORTS`, `PASSTHROUGH RESOURCES`, `ISCSID CONF`, `MULTIPATH BLACKLIST`, and `LVM FILTERS`. |
 | `--nvme-config` | No | Adds `NVME CONFIGURATION` to the default suite, standalone selections, `--uuid`, `check-sudoers`, or `--resource-isolate-settings`. The check is already included by `--storage-check` and `--run-all`. |
 | `--log` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.log` in the current directory. Mutually exclusive with `--output`. |
 | `--output <FILE>` | No | Writes a timestamped plain-text report derived from `FILE`. Mutually exclusive with `--log`. |
@@ -277,12 +278,14 @@ Standalone selectors take precedence over `--uuid` and the full suite. Multiple 
 - `--all-optional` includes the complete resource-isolation report and the standalone NVMe VM-attachment report. Terminal, plain-text, PDF, and JSON outputs receive the same report collection, including skip messages and the process-column header in `Processes on isolated CPUs`.
 - The FC check inventories remote ports whose role contains `Target`, relates each `rport-*` to its local `hostN`, and reports each target WWPN. It counts unique target WWPNs per online host and adds an `FCP targets by fabric` result that groups target ports sharing the same normalized target identity under the local fabric name. An online local FC port with no visible FCP targets is reported as `WARN` with zoning, zoneset, target-port, and fabric guidance.
 - `NVME CONFIGURATION` checks `nvme-cli`, the `nvme_tcp`, `nvme_fabrics`, `nvme_keyring`, `nvme_core`, and `nvme_auth` runtime modules, persistent `nvme_tcp` and `nvme_fabrics` configuration, native NVMe multipath, `/etc/nvme/hostnqn`, and `/etc/nvme/hostid`.
-- `--storage-check` sends the same six storage sections to terminal, plain-text, PDF, and JSON output. A failing storage result still produces requested report files and returns `1`.
+- `--storage-check` sends the same seven storage sections to terminal, plain-text, PDF, and JSON output. A failing storage result still produces requested report files and returns `1`.
 - The default suite no longer runs `NVME CONFIGURATION` unless `--nvme-config` is supplied. `--storage-check` and `--run-all` continue to include it automatically.
 - `PF9 SERVICE FILESYSTEMS` runs only when the corresponding PF9 package is installed and its service is active. It checks `/var/lib/nginx` for at least 50 GiB with active `pf9-glance-api.service`, and `/opt/pf9/pf9-cindervolume-base/state/conversion` for at least 100 GiB with active `pf9-cindervolume-base.service`.
 - PF9 service filesystem checks report the backing source, target, filesystem type, and mount options. NFS-backed paths also require a matching active entry in `/etc/fstab`; missing capacity, mount details, or NFS persistence is reported as `WARN`.
 - Active, installed PF9 roles now report override-file content separately from ownership. Nova, Cinder, and Glance override files are expected to be owned by `pf9:pf9group`; missing optional override files are informational where applicable.
 - An active, installed Glance role validates the required Cinder-store parameter names in `/etc/glance-api.conf`. Password values are reported only as `configured` or `missing` and are not printed.
+- `PASSTHROUGH RESOURCES` runs after `FC PORTS` in the default suite, `--storage-check`, and `--run-all`, and after `NIC PASSTHROUGH CONFIGURATION` in `--resource-isolate-settings`. It prints once per report. A NIC is "unused" when none of its interfaces has a non-link-local IPv4/IPv6 address, is a bond member, or is the parent of a VLAN. SR-IOV virtual functions and ASPEED/Matrox BMC video chips (unless a 3D controller) are skipped.
+- When `/proc/cmdline` has no dedicated CPU or hugepage parameters, `KERNEL COMMAND LINE` shows the message `no cpu/mem resource isolation configuration applied/found` and a second row with the current kernel command line.
 - Bond interfaces that are present but do not use `802.3ad` now report `INFO` instead of `WARN`.
 - The NVMe applicability guidance now states that the result can be ignored when the environment does not use NVMe as the workload backend.
 
@@ -1062,6 +1065,43 @@ FC PORTS
 │ FC ports │  WARN  │ no FC ports found on this node                       │
 │          │        │ (/sys/class/fc_host/host* absent)                    │
 ╰──────────────────────────────────────────────────────────────────────────╯
+```
+
+- `PASSTHROUGH RESOURCES` output. The section prints after `FC PORTS` and lists NICs not used for an IP address, bond, or VLAN, and GPUs, with the NUMA node of each device:
+```
+PASSTHROUGH RESOURCES
+╭──────────────────────┬────────┬───────────────────────────────────────────────────────────────────────────────╮
+│ Check                │ Status │ Output                                                                        │
+├──────────────────────┼────────┼───────────────────────────────────────────────────────────────────────────────┤
+│ Unused NIC PCI       │  INFO  │ <PCI_DEVICE_ADDRESS> Ethernet controller [0200]: Intel Corporation Ethernet   │
+│ devices              │        │ Controller XXV710 for 25GbE SFP28 [8086:158b] (rev 02)                        │
+│                      │        │         Subsystem: Intel Corporation Ethernet 25G 2P XXV710 Adapter [8086:0000]│
+│                      │        │         Kernel driver in use: vfio-pci                                        │
+│                      │        │         Kernel modules: i40e                                                  │
+│                      │        │         Interface name: not visible to host                                   │
+│                      │        │         NUMA node: 0                                                          │
+├──────────────────────┼────────┼───────────────────────────────────────────────────────────────────────────────┤
+│ GPU PCI devices      │  INFO  │ <PCI_DEVICE_ADDRESS> 3D controller [0302]: NVIDIA Corporation GV100GL         │
+│                      │        │ [10de:1db6] (rev a1)                                                          │
+│                      │        │         Subsystem: NVIDIA Corporation GV100GL [10de:1214]                     │
+│                      │        │         Kernel driver in use: vfio-pci                                        │
+│                      │        │         Kernel modules: nouveau                                               │
+│                      │        │         NUMA node: 1                                                          │
+╰──────────────────────┴────────┴───────────────────────────────────────────────────────────────────────────────╯
+```
+
+When no matching device exists, the rows report `no unused NIC PCI devices found` and `no GPU PCI devices found`. When the NIC is still bound to a host driver, `Interface name` lists the host interface name instead of `not visible to host`. If `ip` cannot be read, the NIC row reports `WARN` instead of guessing which NICs are unused.
+
+- `KERNEL COMMAND LINE` output when no dedicated CPU or memory configuration is found:
+```
+KERNEL COMMAND LINE
+╭──────────────────────────────┬────────┬──────────────────────────────────────────────────────────────────╮
+│ Check                        │ Status │ Output                                                           │
+├──────────────────────────────┼────────┼──────────────────────────────────────────────────────────────────┤
+│ Resource isolation settings  │  INFO  │ no cpu/mem resource isolation configuration applied/found        │
+├──────────────────────────────┼────────┼──────────────────────────────────────────────────────────────────┤
+│ Kernel command line          │  INFO  │ BOOT_IMAGE=/vmlinuz-<KERNEL_VERSION> root=UUID=<UUID> ro         │
+╰──────────────────────────────┴────────┴──────────────────────────────────────────────────────────────────╯
 ```
 
 - Sample output with `check-control-plane` , `--hosts` and `--region` options:
