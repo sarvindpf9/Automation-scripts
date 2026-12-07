@@ -1409,16 +1409,27 @@ def placement_options(devices: Sequence[PciTarget]) -> list[PlacementOption]:
     return options
 
 
-def render_placement_option(
-    index: int,
+def option_matches_run(
     option: PlacementOption,
-    devices: Sequence[PciTarget],
     plans: Sequence[NodePlan],
-    context: PlacementContext,
     single_vm_numa_node: int | None,
-    left_out: Sequence[PciTarget] = (),
-) -> CheckResult:
-    """Render one option as labelled facts plus copy-pasteable config and flavor commands."""
+) -> bool:
+    """True when this run's --single-vm-numa-node / CPU plan is the one the option needs."""
+
+    if option.single_node is not None:
+        return single_vm_numa_node is not None and str(single_vm_numa_node) == option.single_node
+    plan_by_node = {str(plan.node): plan for plan in plans}
+    no_capacity = [
+        node for node in option.hosts
+        if not (plan_by_node.get(node) and plan_by_node[node].dedicated_cpus)
+    ]
+    return single_vm_numa_node is None and not no_capacity
+
+
+def placement_pci_lines(
+    option: PlacementOption, devices: Sequence[PciTarget]
+) -> tuple[list[str], list[str]]:
+    """Return the [pci] (device_spec lines, alias lines) for one option, GPU and NIC alike."""
 
     placed = [device for device in devices if device.bdf]
     policy = dict(option.policy)
@@ -1427,233 +1438,37 @@ def render_placement_option(
         key = (*device.ids, device.device_type or "<type-PCI|type-PF|type-VF>")
         groups.setdefault(key, []).append(device)
     names = build_alias_names(groups)
-
-    def group_policy(group: Sequence[PciTarget]) -> str:
-        # An alias is shared by every device with the same IDs/type, so one remote
-        # member relaxes the whole alias.
-        return "preferred" if any(policy.get(d.bdf or "") == "preferred" for d in group) else "required"
-
-    def key_of(device: PciTarget) -> tuple[str, str, str]:
-        return (*device.ids, device.device_type or "<type-PCI|type-PF|type-VF>")
-
-    plan_by_node = {str(plan.node): plan for plan in plans}
-    no_capacity = [
-        node for node in option.hosts
-        if not (plan_by_node.get(node) and plan_by_node[node].dedicated_cpus)
-    ]
-    if option.single_node is not None:
-        run_with = f"--single-vm-numa-node {option.single_node}"
-        fits = single_vm_numa_node is not None and str(single_vm_numa_node) == option.single_node
-        if not fits:
-            run_with += (
-                f"   <- this run is sized for node {single_vm_numa_node}; re-run with this flag"
-                if single_vm_numa_node is not None
-                else "   <- re-run with this flag to size this node"
-            )
-        run_with += (
-            f"\n              (also give 1 GB pages only to node {option.single_node}: "
-            f"--hugepages-1g {option.single_node}:<COUNT> and 0 on every other node)"
-        )
-    else:
-        run_with = "omit --single-vm-numa-node (multi-domain sizing)"
-        fits = single_vm_numa_node is None and not no_capacity
-        if single_vm_numa_node is not None:
-            run_with += f"   <- this run used --single-vm-numa-node {single_vm_numa_node}; re-run without it"
-        elif no_capacity:
-            run_with += f"   <- current plan has no dedicated CPUs on node(s) {', '.join(no_capacity)}"
-
-    blockers = [d for d in placed if not d.safe]
-    mixed = [
-        f"{names[key]} spans nodes {', '.join(sorted({d.numa_node for d in group}))}"
-        for key, group in groups.items()
-        if len({d.numa_node for d in group}) > 1
-    ]
-    unknown = [d.bdf for d in placed if not _node_is_known(d.numa_node)]
-
-    sized_here = (
-        option.single_node is not None
-        and context.sized_for_node is not None
-        and str(context.sized_for_node) == option.single_node
-    )
-    vcpus = context.vcpus if sized_here else "<VCPUS>"
-    memory = context.memory_mib if sized_here else "<RAM_MIB>"
-    emulator = " \\\n        --property hw:emulator_threads_policy=share" if context.shared_cpus else ""
-
-    lines = [
-        f"Placement : {option.title}",
-        f"Run with  : {run_with}",
-        f"Why       : {option.why}",
-        f"Trade-off : {option.tradeoff}",
-        "Devices   :",
-    ]
-    for device in placed:
-        key = key_of(device)
-        lines.append(
-            f"    {'GPU' if device.kind == 'gpu' else 'NIC'} {device.bdf}  node {device.numa_node:<7}"
-            f" numa_policy={group_policy(groups[key]):<10} alias={names[key]}"
-        )
-    for device in left_out:
-        lines.append(f"    left out ({'GPU' if device.kind == 'gpu' else 'NIC'} {device.bdf}, node {device.numa_node}): not on this node")
-    if blockers:
-        lines.append("Readiness : BLOCKED until resolved, do not apply yet:")
-        lines += [f"    - {d.bdf}: {d.reason}" for d in blockers]
-    else:
-        lines.append("Readiness : OK, every selected device passed the passthrough checks")
-    for note in mixed:
-        lines.append(
-            f"Note      : alias {note}; Nova takes the requested count from the node the guest runs on."
-        )
-    if unknown:
-        lines.append(
-            f"Note      : NUMA node unknown for {', '.join(unknown)}; they are set to preferred "
-            "because locality cannot be guaranteed. Confirm in BIOS."
-        )
-
-    lines += ["", "Compute node - add under [pci] in the PCD nova override (device_spec limits the pool to exactly these devices):"]
+    device_specs: list[str] = []
     for device in placed:
         if not device.safe:
-            lines.append(f"    # NOT READY ({device.reason})")
-        lines.append(f'    device_spec = {{"address": "{device.bdf}"}}')
-    for (vendor, product, device_type), group in groups.items():
-        lines.append(
-            f'    alias = {{"vendor_id": "{vendor}", "product_id": "{product}", "device_type": "{device_type}", '
-            f'"numa_policy": "{group_policy(group)}", "name": "{names[(vendor, product, device_type)]}"}}'
-        )
-    lines += [
-        "",
-        "Controller nova.conf - same alias lines under [pci]; add PciPassthroughFilter to [filter_scheduler] enabled_filters.",
-        "",
-        "Flavor (boots the VM with exactly this combination):",
-        f"    openstack flavor create <FLAVOR_NAME> --vcpus {vcpus} --ram {memory} --disk <DISK_GIB>",
+            device_specs.append(f"# NOT READY ({device.reason})")
+        device_specs.append(f'device_spec = {{"address": "{device.bdf}"}}')
+    aliases = [
+        f'alias = {{"vendor_id": "{vendor}", "product_id": "{product}", "device_type": "{device_type}", '
+        f'"numa_policy": "'
+        + ("preferred" if any(policy.get(d.bdf or "") == "preferred" for d in group) else "required")
+        + f'", "name": "{names[(vendor, product, device_type)]}"}}'
+        for (vendor, product, device_type), group in groups.items()
     ]
-    properties = [
-        "--property hw:cpu_policy=dedicated",
-        "--property hw:mem_page_size=1GB",
-        f"--property hw:numa_nodes={len(option.hosts)}",
-        "--property pci_passthrough:alias="
-        + ",".join(f"{names[key]}:{len(group)}" for key, group in groups.items()),
-    ]
-    if not context.hugepages_configured:
-        lines.append("    # BLOCKED: configure per-node 1 GiB hugepages before creating this flavor.")
-    lines.append(
-        "    openstack flavor set <FLAVOR_NAME> \\\n        "
-        + " \\\n        ".join(properties)
-        + (context.thread_property.replace(" --property", " \\\n        --property", 1) if context.thread_property else "")
-        + emulator
-    )
-    if len(option.hosts) > 1:
-        lines.append(
-            "    # Guest vCPUs and RAM are split evenly across the guest NUMA cells; use hw:numa_cpus.N / "
-            "hw:numa_mem.N for an uneven split."
-        )
-    if vcpus.startswith("<") or memory.startswith("<"):
-        lines.append("    # Set <VCPUS>/<RAM_MIB> after sizing this layout (see the sizing flags).")
-
-    # OK = nothing stops applying it: no blockers, and either this run was sized for it or it
-    # is the single-domain recommendation (whose "Run with" line already says to re-run).
-    ok = not blockers and (fits or (option.recommended and option.single_node is not None))
-    return result(
-        f"Option {index}"
-        f"{' (recommended)' if option.recommended else ''}"
-        f"{' (matches this run)' if fits else ''}",
-        "OK" if ok else "WARN",
-        "\n".join(lines),
-    )
+    return device_specs, aliases
 
 
-def numa_placement_recommendation(
+def select_option_sets(
     gpus: Sequence[PciTarget],
     nics: Sequence[PciTarget],
-    plans: Sequence[NodePlan],
-    single_vm_numa_node: int | None = None,
-    *,
     selected_gpus: Sequence[PciTarget] | None = None,
     selected_nics: Sequence[PciTarget] | None = None,
-    context: PlacementContext | None = None,
-) -> list[CheckResult]:
-    """Recommend how to boot the VM from where lspci/sysfs placed each device.
+) -> list[tuple[list[PciTarget], list[PciTarget], list[PlacementOption]]]:
+    """Group the candidate devices into (devices, left_out, options) sets, one per node pairing."""
 
-    ``gpus``/``nics`` are everything discovered (used for the per-node picture).
-    ``selected_*`` (from --pci-gpu/--pci-nic) pin the exact combination to plan for; a
-    kind left as None falls back to every discovered GPU / every passthrough-ready NIC.
-    Without any selection each node holding both a GPU and a ready NIC gets its own
-    single-domain recommendation.
-    """
-
-    context = context or PlacementContext()
-    plan_by_node = {str(plan.node): plan for plan in plans}
-    unused_nics = [nic for nic in nics if nic.unused]
-    ready_nics = [nic for nic in unused_nics if nic.safe]
-    pending_nics = [nic for nic in unused_nics if not nic.safe]
-    busy_nics = [nic for nic in nics if not nic.unused]
     explicit = selected_gpus is not None or selected_nics is not None
     chosen_gpus = list(selected_gpus) if selected_gpus is not None else list(gpus)
-    chosen_nics = list(selected_nics) if selected_nics is not None else unused_nics
+    chosen_nics = list(selected_nics) if selected_nics is not None else [n for n in nics if n.unused]
     candidates = [*chosen_gpus, *chosen_nics]
-
-    def names(devices: Iterable[PciTarget]) -> str:
-        return ", ".join(device.bdf or "<unknown>" for device in devices) or "-"
-
-    def at(devices: Iterable[PciTarget], node: str) -> list[PciTarget]:
-        return [d for d in devices if d.numa_node == node]
-
-    def capacity(node: str) -> str:
-        plan = plan_by_node.get(node)
-        if plan is None:
-            return "no calculated plan for this node"
-        if not plan.dedicated_cpus:
-            return "no dedicated CPUs in the current plan"
-        return (
-            f"{len(plan.dedicated_cpus)} dedicated logical CPUs ({compress_cpu_list(plan.dedicated_cpus)}), "
-            f"{plan.hugepages_1g - plan.reserved_hugepages_1g} guest 1 GB pages"
-        )
-
-    rows = [result(
-        "Per-node placement", "INFO",
-        "\n".join(
-            f"NUMA node {node}:\n"
-            f"      GPU:         {names(at(gpus, node))}\n"
-            f"      NIC ready:   {names(at(ready_nics, node))}\n"
-            + (
-                f"      NIC pending: {names(at(pending_nics, node))}   (unused, IOMMU not ready)\n"
-                if at(pending_nics, node) else ""
-            )
-            + f"      NIC in use:  {names(at(busy_nics, node))}\n"
-            f"      Pinned CPUs: {capacity(node)}"
-            for node in sorted(plan_by_node, key=int)
-        ) or "no NUMA nodes in the calculated plan",
-    )]
-    unknown = [d for d in candidates if not _node_is_known(d.numa_node)]
-    if unknown:
-        rows.append(result(
-            "NUMA node unknown", "WARN",
-            f"{names(unknown)}: sysfs/lspci report no NUMA node (-1 or missing), so locality cannot be "
-            "judged. Check BIOS NUMA/SNC settings before choosing hw:numa_nodes.",
-        ))
-    if explicit:
-        def listing(chosen: Sequence[PciTarget], given: bool, fallback: str) -> str:
-            if not given:
-                return f"<{fallback}>"
-            return ", ".join(f"{d.bdf} (node {d.numa_node})" for d in chosen) or "-"
-        rows.append(result(
-            "Selected devices", "INFO",
-            "Exact combination requested with --pci-gpu / --pci-nic:\n"
-            f"      GPU: {listing(chosen_gpus, selected_gpus is not None, 'not given: using every discovered GPU')}\n"
-            f"      NIC: {listing(chosen_nics, selected_nics is not None, 'not given: using every passthrough-ready NIC')}",
-        ))
-
     gpu_nodes = {d.numa_node for d in chosen_gpus if _node_is_known(d.numa_node)}
     nic_nodes = {d.numa_node for d in chosen_nics if _node_is_known(d.numa_node)}
     colocated = sorted(gpu_nodes & nic_nodes, key=int)
-    option_sets: list[tuple[list[PciTarget], list[PciTarget], list[PlacementOption]]] = []
-    if explicit:
-        option_sets.append((candidates, [], placement_options(candidates)))
-    elif colocated:
-        for node in colocated:
-            here = at(candidates, node)
-            option_sets.append((here, [d for d in candidates if d not in here], placement_options(here)))
-    elif candidates:
-        option_sets.append((candidates, [], placement_options(candidates)))
+    option_sets = select_option_sets(gpus, nics, selected_gpus, selected_nics)
 
     if not candidates:
         rows.append(result(
@@ -1665,6 +1480,9 @@ def numa_placement_recommendation(
     for devices, left_out, options in option_sets:
         for option in options:
             index += 1
+            if single_vm_numa_node is not None:
+                # The operator already chose the node; do not label any option as preferred.
+                option = replace(option, recommended=False)
             rows.append(render_placement_option(
                 index, option, devices, plans, context, single_vm_numa_node, left_out
             ))
