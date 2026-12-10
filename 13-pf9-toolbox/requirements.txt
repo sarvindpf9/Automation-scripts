@@ -1,0 +1,9 @@
+setuptools
+cinder
+openstack-placement
+osc-placement
+openstacksdk
+python-openstackclient
+requests
+reportlab
+rich

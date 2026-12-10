@@ -3171,7 +3171,9 @@ def check_nova_cpu_passthrough_config() -> list[CheckResult]:
     return rows
 
 
-def conditional_resource_isolation_reports() -> list[tuple[str, list[CheckResult]]]:
+def conditional_resource_isolation_reports(
+    *, force_cpu_checks: bool = False, force_pci_checks: bool = False
+) -> list[tuple[str, list[CheckResult]]]:
     """Return checks enabled by detected CPU, memory, and VFIO settings."""
 
     reports: list[tuple[str, list[CheckResult]]] = []
@@ -3212,12 +3214,22 @@ def conditional_resource_isolation_reports() -> list[tuple[str, list[CheckResult
         )
         reports.extend(
             [
-                (title, [result("Resource isolation settings", "INFO", skipped)])
-                for title in (
+                (
                     "CPU ISOLATION",
+                    check_cpu_isolation()
+                    if force_cpu_checks
+                    else [result("Resource isolation settings", "INFO", skipped)],
+                ),
+                (
                     "CURRENT HUGEPAGE ALLOCATION",
+                    [result("Resource isolation settings", "INFO", skipped)],
+                ),
+                (
                     "IRQ PLACEMENT",
-                )
+                    check_irq_placement()
+                    if force_cpu_checks
+                    else [result("Resource isolation settings", "INFO", skipped)],
+                ),
             ]
         )
 
@@ -3225,7 +3237,7 @@ def conditional_resource_isolation_reports() -> list[tuple[str, list[CheckResult
     vfio_pci_loaded = bool(
         re.search(r"^vfio_pci\s", modules.stdout, re.MULTILINE)
     ) or Path("/sys/module/vfio_pci").is_dir()
-    if vfio_pci_loaded:
+    if vfio_pci_loaded or force_pci_checks:
         reports.append(("NIC PASSTHROUGH CONFIGURATION", check_nic_passthrough()))
     else:
         reports.append(
@@ -3254,7 +3266,10 @@ def passthrough_resources_report() -> tuple[str, list[CheckResult]]:
 
 
 def resource_isolation_reports(
-    *, include_passthrough_resources: bool = True
+    *,
+    include_passthrough_resources: bool = True,
+    force_cpu_checks: bool = False,
+    force_pci_checks: bool = False,
 ) -> list[tuple[str, list[CheckResult]]]:
     """Return the complete standalone resource-isolation report.
 
@@ -3263,7 +3278,12 @@ def resource_isolation_reports(
     """
 
     reports = [("VIRTUALIZATION AND KVM", check_cpu_virtualization())]
-    reports.extend(conditional_resource_isolation_reports())
+    reports.extend(
+        conditional_resource_isolation_reports(
+            force_cpu_checks=force_cpu_checks,
+            force_pci_checks=force_pci_checks,
+        )
+    )
     if include_passthrough_resources:
         reports.append(passthrough_resources_report())
     reports.append(
@@ -3320,6 +3340,19 @@ def build_parser() -> argparse.ArgumentParser:
             "standalone storage checks, and resource-isolation checks; "
             "check-control-plane is excluded"
         ),
+    )
+    parser.add_argument(
+        "--list-pci",
+        action="store_true",
+        help=(
+            "run PCI passthrough resource and NIC passthrough configuration "
+            "checks with the full report"
+        ),
+    )
+    parser.add_argument(
+        "--isolcpu",
+        action="store_true",
+        help="run CPU isolation and IRQ placement checks with the full report",
     )
     parser.add_argument(
         "--resource-isolate-settings",
@@ -4040,18 +4073,19 @@ def write_json_report(
 
 
 def storage_reports(
-    *, include_nvme: bool = False
+    *, include_nvme: bool = False, include_passthrough_resources: bool = True
 ) -> list[tuple[str, list[CheckResult]]]:
     """Run the core host-storage checks in their normal report order."""
 
     reports = [
         ("ISCSI INITIATOR", check_iscsi_initiator()),
         ("FC PORTS", check_fc_ports()),
-        passthrough_resources_report(),
         ("ISCSID CONF", check_iscsid_conf()),
         ("MULTIPATH BLACKLIST", check_multipath_blacklist()),
         ("LVM FILTERS", check_lvm_filters()),
     ]
+    if include_passthrough_resources:
+        reports.insert(2, passthrough_resources_report())
     if include_nvme:
         reports.insert(0, ("NVME CONFIGURATION", check_nvme_configuration()))
     return reports
@@ -4142,7 +4176,12 @@ def run_selected_checks(
         ]
     )
     reports.extend(
-        storage_reports(include_nvme=arguments.nvme_config or arguments.run_all)
+        storage_reports(
+            include_nvme=arguments.nvme_config or arguments.run_all,
+            include_passthrough_resources=(
+                arguments.list_pci or arguments.run_all
+            ),
+        )
     )
     reports.extend(
         [
@@ -4161,12 +4200,28 @@ def run_selected_checks(
             ("PF9 USER AND GROUP", check_pf9_user_group()),
         ]
     )
-    if run_all_optional:
+    if not arguments.run_all:
+        reports.append(("KERNEL COMMAND LINE", check_kernel_cpu_parameters()))
+    if arguments.run_all:
         reports.extend(
-            resource_isolation_reports(include_passthrough_resources=False)
+            resource_isolation_reports(
+                include_passthrough_resources=False,
+                force_cpu_checks=True,
+                force_pci_checks=True,
+            )
         )
     else:
-        reports.extend(conditional_resource_isolation_reports())
+        if arguments.isolcpu:
+            reports.extend(
+                [
+                    ("CPU ISOLATION", check_cpu_isolation()),
+                    ("IRQ PLACEMENT", check_irq_placement()),
+                ]
+            )
+        if arguments.list_pci:
+            reports.append(
+                ("NIC PASSTHROUGH CONFIGURATION", check_nic_passthrough())
+            )
     return reports
 
 
@@ -4206,6 +4261,8 @@ def main() -> int:
         and not arguments.all_optional
         and not arguments.run_all
         and not arguments.nvme_config
+        and not arguments.list_pci
+        and not arguments.isolcpu
     )
     storage_only = arguments.storage_check and not arguments.run_all
     resource_isolation_only = (

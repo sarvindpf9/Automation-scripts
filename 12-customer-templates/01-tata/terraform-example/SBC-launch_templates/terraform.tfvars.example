@@ -1,0 +1,86 @@
+# Copy to terraform.tfvars (git-ignored) and fill in. Credentials can instead
+# come from OS_* environment variables / clouds.yaml.
+
+# openstack_user_name   = "<OS_USERNAME>"
+# openstack_tenant_name = "<OS_TENANT>"
+# openstack_password    = "<OS_PASSWORD>"
+# openstack_auth_url    = "<KEYSTONE_ENDPOINT>/v3"
+# openstack_region      = "<REGION_NAME>"
+
+# System settings
+custom_name             = "<STACK_NAME>"
+availability_zone       = "<AVAILABILITY_ZONE>"
+image                   = "<GLANCE_IMAGE_NAME>"
+flavor                  = "<FLAVOR_NAME>"
+security_group          = "<SECURITY_GROUP_NAME>"
+sbc_system_name         = "<SBC_SYSTEM_NAME>"
+personality             = "isbc"
+enable_rest             = "enabled"
+enable_core_ema         = "enabled"
+enable_ts               = "enabled"
+enable_ere              = "disabled"
+cinder_boot_volume_size = 100
+cinder_volume_size      = 300
+# tipc_id               = "1501"   # unique per redundancy group
+# add_ha_ip_suffix      = true
+
+# Instance names
+sbc_active_name  = "<ACTIVE_CE_NAME>"
+sbc_standby_name = "<STANDBY_CE_NAME>"
+
+# Networks (Neutron network IDs)
+provider_network_mgt0 = "<MGT0_NETWORK_ID>"
+provider_network_ha   = "<HA0_NETWORK_ID>"
+# pkt0/pkt1 are passthrough NICs from the flavor: no network ID, no Neutron port.
+
+# mgt0
+is_dhcp_enabled_on_mgt0 = false
+mgt0_gateway            = "<MGT0_GATEWAY>"
+mgt0_subnet_prefix      = 24
+mgt0_ip_address_active  = "<MGT0_IP_ACTIVE>"
+mgt0_ip_address_standby = "<MGT0_IP_STANDBY>"
+
+# ha0
+is_dhcp_enabled_on_ha0 = false
+ha0_gateway            = "<HA0_GATEWAY>"
+ha0_subnet_prefix      = 24
+ha0_ip_address_active  = "<HA0_IP_ACTIVE>"
+ha0_ip_address_standby = "<HA0_IP_STANDBY>"
+
+# pkt0
+is_dhcp_enabled_on_pkt0 = false
+pkt0_gateway            = "<PKT0_GATEWAY>"
+pkt0_subnet_prefix      = 24
+vlan_id_pkt0            = "<PKT0_VLAN_ID>"
+pkt0_ip_address_active  = "<PKT0_IP_ACTIVE>"
+pkt0_ip_address_standby = "<PKT0_IP_STANDBY>"
+pkt0_mac_address_active  = "<PKT0_MAC_ACTIVE>"    # physical MAC seen by the guest
+pkt0_mac_address_standby = "<PKT0_MAC_STANDBY>"
+pkt0_virtual_ip_address = "<PKT0_VIP>"
+
+# pkt1
+is_dhcp_enabled_on_pkt1 = false
+pkt1_gateway            = "<PKT1_GATEWAY>"
+pkt1_subnet_prefix      = 24
+vlan_id_pkt1            = "<PKT1_VLAN_ID>"
+pkt1_ip_address_active  = "<PKT1_IP_ACTIVE>"
+pkt1_ip_address_standby = "<PKT1_IP_STANDBY>"
+pkt1_mac_address_active  = "<PKT1_MAC_ACTIVE>"
+pkt1_mac_address_standby = "<PKT1_MAC_STANDBY>"
+pkt1_virtual_ip_address = "<PKT1_VIP>"
+
+# EMS (ems_password: prefer TF_VAR_ems_password over writing it here)
+ems_user_name = "<EMS_USER>"
+# ems_password = "<EMS_PASSWORD>"
+ems_ip_1   = "<EMS_IP_1>"
+ems_ip_2   = "<EMS_IP_2>"
+cluster_id = "<EMS_CLUSTER_ID>"
+# ems_fqdn        = ""
+# download_config = true
+
+# GPU
+use_gpu_for_transcoding = false
+
+# SBC login keys
+admin_ssh_key       = "<ADMIN_SSH_PUBLIC_KEY>"
+linux_admin_ssh_key = "<LINUXADMIN_SSH_PUBLIC_KEY>"

@@ -27,9 +27,9 @@ Python edition of the local Platform9 host health-check utility.
 2. Runs the full host-check suite, every non-parameterized check, the core storage-only report, selected standalone storage checks, or a single VM check.
 3. Displays each result as `OK`, `WARN`, `FAIL`, `INFO`, or `ERROR` in a Rich terminal table.
 4. Prints `/etc/hosts` and `/etc/fstab`, reports an unset LVM `filter`/`global_filter` as a warning, and checks the Open vSwitch/OVN packages or command providers required by the host checks.
-5. Detects dedicated CPU or hugepage parameters in `/proc/cmdline` and conditionally runs the kernel command-line, CPU-isolation, hugepage-allocation, and IRQ-placement checks. When no matching parameter exists, `KERNEL COMMAND LINE` shows the message `no cpu/mem resource isolation configuration applied/found` plus a second row with the host's current kernel command line, and the other sections report that no dedicated CPU or memory configuration was found.
-6. Runs the NIC-passthrough checks when `vfio_pci` is loaded; otherwise, the section reports that no NIC passthrough settings are configured.
-7. Prints a `PASSTHROUGH RESOURCES` section directly after `FC PORTS`. It lists unused NICs (no IP address, bond or VLAN use; SR-IOV VFs skipped) and GPUs (BMC video chips skipped) as `lspci -nnks` blocks with interface names (NICs only) and the NUMA node. In `--resource-isolate-settings` it prints after `NIC PASSTHROUGH CONFIGURATION`.
+5. Prints `KERNEL COMMAND LINE` in the default full report. `--isolcpu` additionally runs `CPU ISOLATION` and `IRQ PLACEMENT`; `CURRENT HUGEPAGE ALLOCATION` remains part of `--resource-isolate-settings` and `--run-all`.
+6. Runs `NIC PASSTHROUGH CONFIGURATION` with the full report only when `--list-pci` is supplied. The section is also included by `--resource-isolate-settings` and `--run-all`.
+7. With `--list-pci`, prints `PASSTHROUGH RESOURCES` directly after `FC PORTS`. It lists unused NICs (no IP address, bond or VLAN use; SR-IOV VFs skipped) and GPUs (BMC video chips skipped) as `lspci -nnks` blocks with interface names (NICs only) and the NUMA node. The section is also included by `--storage-check`, `--resource-isolate-settings`, and `--run-all`.
 8. Optionally creates timestamped plain-text, PDF, and JSON reports containing the same sections displayed in the terminal.
 9. Validates the NVMe CLI, required runtime and persistent kernel modules, native multipath, host identity files, and the NVMe subsystems attached to running VMs.
 10. Checks the filesystems backing active PF9 Glance and Cinder services, including minimum capacity and persistent `/etc/fstab` entries for NFS mounts.
@@ -97,6 +97,12 @@ source venv/bin/activate
 # Run the full default host-check suite
 ./hostinfo_check
 
+# Add passthrough-resource and NIC-passthrough checks to the full suite
+./hostinfo_check --list-pci
+
+# Add CPU-isolation and IRQ-placement checks to the full suite
+./hostinfo_check --isolcpu
+
 # Add the passwordless-sudo check to the full suite
 ./hostinfo_check check-sudoers
 
@@ -136,7 +142,7 @@ source <OPENSTACK_RC_FILE>
 # Run only the CPU, hugepage, IRQ, KVM, NIC-passthrough, and Nova checks
 ./hostinfo_check --resource-isolate-settings
 
-# Run all optional checks, including the complete resource-isolation report
+# Run all optional standalone checks
 ./hostinfo_check --all-optional
 
 # Run every non-parameterized check, including passwordless sudo
@@ -248,8 +254,10 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 | `--uuid <VM_UUID>` | No | Runs the single-VM libvirt and multipath check when no standalone storage selector is present. |
 | `--virsh` | No | Hidden compatibility flag accepted by the parser. It does not alter check selection or report content. |
 | `--resource-isolate-settings` | No | Runs only the CPU, hugepage, IRQ, KVM, NIC-passthrough, passthrough-resources, and Nova resource-isolation report. |
-| `--all-optional` | No | Runs all optional storage checks, including the per-VM NVMe attachment check, and the complete resource-isolation report, excluding the passwordless-sudo listing. |
+| `--all-optional` | No | Runs all optional standalone checks except the passwordless-sudo listing. Resource sections remain gated by `--list-pci` and `--isolcpu`. |
 | `--run-all` | No | Runs every non-parameterized check: the default suite, passwordless-sudo listing, standalone storage checks, and complete resource-isolation report. It overrides `--storage-check` and `--resource-isolate-settings`; if `--uuid` is also supplied, that VM check is included. |
+| `--list-pci` | No | Adds `PASSTHROUGH RESOURCES` and `NIC PASSTHROUGH CONFIGURATION` to the full report. These sections remain included without this flag in `--storage-check` or `--resource-isolate-settings`, as applicable, and both are included by `--run-all`. |
+| `--isolcpu` | No | Adds `CPU ISOLATION` and `IRQ PLACEMENT` to the full report. `--run-all` includes these sections without this flag. |
 | `--storage-check` | No | Runs only `NVME CONFIGURATION`, `ISCSI INITIATOR`, `FC PORTS`, `PASSTHROUGH RESOURCES`, `ISCSID CONF`, `MULTIPATH BLACKLIST`, and `LVM FILTERS`. |
 | `--nvme-config` | No | Adds `NVME CONFIGURATION` to the default suite, standalone selections, `--uuid`, `check-sudoers`, or `--resource-isolate-settings`. The check is already included by `--storage-check` and `--run-all`. |
 | `--log` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.log` in the current directory. Mutually exclusive with `--output`. |
@@ -257,7 +265,7 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 | `--pdf` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.pdf`. Requires `reportlab`. |
 | `--json` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.json`. |
 
-Standalone selectors take precedence over `--uuid` and the full suite. Multiple standalone selectors can be supplied together. `check-control-plane` can run alone or alongside other standalone actions, but it is intentionally excluded from `--run-all`. `--resource-isolate-settings` runs only its specific report. `--all-optional` includes the standalone storage checks and the complete resource-isolation report in the full suite. Unless `--run-all` is present, `--storage-check` takes precedence when combined with other selection flags, including `--all-optional`, and runs only its six core storage sections. `--run-all` overrides the storage-only and resource-isolation-only modes. `--pdf` and `--json` can be combined with terminal-only output, `--log`, or `--output`; every requested format receives the same collected check sections.
+Standalone selectors take precedence over `--uuid` and the full suite. Multiple standalone selectors can be supplied together. `check-control-plane` can run alone or alongside other standalone actions, but it is intentionally excluded from `--run-all`. `--resource-isolate-settings` runs only its specific report. `--all-optional` includes the standalone storage checks in the full suite; add `--list-pci` or `--isolcpu` to include their corresponding gated sections. Unless `--run-all` is present, `--storage-check` takes precedence when combined with other selection flags, including `--all-optional`, and runs only its storage sections. `--run-all` overrides the storage-only and resource-isolation-only modes and includes all resource-isolation sections without the new flags. `--pdf` and `--json` can be combined with terminal-only output, `--log`, or `--output`; every requested format receives the same collected check sections.
 
 ### Output and exit behaviour
 
@@ -274,8 +282,9 @@ Standalone selectors take precedence over `--uuid` and the full suite. Multiple 
 - A missing or non-`15` multipath `defaults.checker_timeout` value is reported as `WARN`.
 - Missing PF9 rsyslog configuration or rules are reported as `WARN`.
 - `/etc/fstab` is included in the default report. An unreadable file is reported as `FAIL`.
-- The default suite conditionally includes resource-isolation sections based on `/proc/cmdline` and the loaded `vfio_pci` module. Skipped sections remain visible with an `INFO` result explaining why they were skipped.
-- `--all-optional` includes the complete resource-isolation report and the standalone NVMe VM-attachment report. Terminal, plain-text, PDF, and JSON outputs receive the same report collection, including skip messages and the process-column header in `Processes on isolated CPUs`.
+- The default suite always includes `KERNEL COMMAND LINE` but does not execute or display `PASSTHROUGH RESOURCES`, `CPU ISOLATION`, `CURRENT HUGEPAGE ALLOCATION`, `IRQ PLACEMENT`, or `NIC PASSTHROUGH CONFIGURATION`.
+- `--list-pci` adds `PASSTHROUGH RESOURCES` and `NIC PASSTHROUGH CONFIGURATION`; `--isolcpu` adds `CPU ISOLATION` and `IRQ PLACEMENT`. `CURRENT HUGEPAGE ALLOCATION` is included by `--resource-isolate-settings` and `--run-all`.
+- `--all-optional` includes the standalone optional checks but retains the same resource-section gating as the default report. Terminal, plain-text, PDF, and JSON outputs receive the same selected sections.
 - The FC check inventories remote ports whose role contains `Target`, relates each `rport-*` to its local `hostN`, and reports each target WWPN. It counts unique target WWPNs per online host and adds an `FCP targets by fabric` result that groups target ports sharing the same normalized target identity under the local fabric name. An online local FC port with no visible FCP targets is reported as `WARN` with zoning, zoneset, target-port, and fabric guidance.
 - `NVME CONFIGURATION` checks `nvme-cli`, the `nvme_tcp`, `nvme_fabrics`, `nvme_keyring`, `nvme_core`, and `nvme_auth` runtime modules, persistent `nvme_tcp` and `nvme_fabrics` configuration, native NVMe multipath, `/etc/nvme/hostnqn`, and `/etc/nvme/hostid`.
 - `--storage-check` sends the same seven storage sections to terminal, plain-text, PDF, and JSON output. A failing storage result still produces requested report files and returns `1`.
@@ -284,8 +293,8 @@ Standalone selectors take precedence over `--uuid` and the full suite. Multiple 
 - PF9 service filesystem checks report the backing source, target, filesystem type, and mount options. NFS-backed paths also require a matching active entry in `/etc/fstab`; missing capacity, mount details, or NFS persistence is reported as `WARN`.
 - Active, installed PF9 roles now report override-file content separately from ownership. Nova, Cinder, and Glance override files are expected to be owned by `pf9:pf9group`; missing optional override files are informational where applicable.
 - An active, installed Glance role validates the required Cinder-store parameter names in `/etc/glance-api.conf`. Password values are reported only as `configured` or `missing` and are not printed.
-- `PASSTHROUGH RESOURCES` runs after `FC PORTS` in the default suite, `--storage-check`, and `--run-all`, and after `NIC PASSTHROUGH CONFIGURATION` in `--resource-isolate-settings`. It prints once per report. A NIC is "unused" when none of its interfaces has a non-link-local IPv4/IPv6 address, is a bond member, or is the parent of a VLAN. SR-IOV virtual functions and ASPEED/Matrox BMC video chips (unless a 3D controller) are skipped.
-- When `/proc/cmdline` has no dedicated CPU or hugepage parameters, `KERNEL COMMAND LINE` shows the message `no cpu/mem resource isolation configuration applied/found` and a second row with the current kernel command line.
+- `PASSTHROUGH RESOURCES` runs after `FC PORTS` with `--list-pci`, `--storage-check`, and `--run-all`, and after `NIC PASSTHROUGH CONFIGURATION` in `--resource-isolate-settings`. It prints once per report. A NIC is "unused" when none of its interfaces has a non-link-local IPv4/IPv6 address, is a bond member, or is the parent of a VLAN. SR-IOV virtual functions and ASPEED/Matrox BMC video chips (unless a 3D controller) are skipped.
+- In the default full report, `KERNEL COMMAND LINE` validates the relevant kernel parameters and includes the current command line. In `--resource-isolate-settings`, when `/proc/cmdline` has no dedicated CPU or hugepage parameters, the section instead reports `no cpu/mem resource isolation configuration applied/found` with the current command line.
 - Bond interfaces that are present but do not use `802.3ad` now report `INFO` instead of `WARN`.
 - The NVMe applicability guidance now states that the result can be ignored when the environment does not use NVMe as the workload backend.
 
@@ -297,11 +306,13 @@ Terminal and generated reports can expose infrastructure and account details. St
 - help section output:
 ```
 ./hostinfo_check -h
-usage: hostinfo_check.py [-h] [--hosts] [--region REGION] [--uuid UUID] [--all-optional]
-                         [--run-all] [--resource-isolate-settings]
-                         [--storage-check] [--nvme-config]
+usage: hostinfo_check.py [-h] [--hosts] [--region REGION] [--uuid UUID]
+                         [--all-optional] [--run-all] [--list-pci] [--isolcpu]
+                         [--resource-isolate-settings] [--storage-check]
+                         [--nvme-config]
                          [--glance-mount-dir GLANCE_MOUNT_DIR]
                          [--log | --output OUTPUT] [--pdf] [--json]
+                         [--org NAME]
                          [CHECK ...]
 
 Run Platform9 host readiness and storage checks.
@@ -325,6 +336,10 @@ options:
   --run-all             run every non-parameterized check, including passwordless
                         sudo, standalone storage checks, and resource-isolation
                         checks; check-control-plane is excluded (default: False)
+  --list-pci            run PCI passthrough resource and NIC passthrough
+                        configuration checks with the full report (default: False)
+  --isolcpu             run CPU isolation and IRQ placement checks with the full
+                        report (default: False)
   --resource-isolate-settings
                         run only CPU, hugepage, IRQ, KVM, and PCI passthrough
                         checks (default: False)
@@ -338,6 +353,8 @@ options:
   --output OUTPUT       write a plain-text report (default: None)
   --pdf                 write a timestamped color-coded PDF report (default: False)
   --json                write a timestamped machine-parseable JSON report (default: False)
+  --org NAME            add an organisation name to PDF, JSON, or log output
+                        (default: None)
 ```
 
 - Print with all options set:
@@ -1092,7 +1109,7 @@ PASSTHROUGH RESOURCES
 
 When no matching device exists, the rows report `no unused NIC PCI devices found` and `no GPU PCI devices found`. When the NIC is still bound to a host driver, `Interface name` lists the host interface name instead of `not visible to host`. If `ip` cannot be read, the NIC row reports `WARN` instead of guessing which NICs are unused.
 
-- `KERNEL COMMAND LINE` output when no dedicated CPU or memory configuration is found:
+- `KERNEL COMMAND LINE` output from `--resource-isolate-settings` when no dedicated CPU or memory configuration is found:
 ```
 KERNEL COMMAND LINE
 ╭──────────────────────────────┬────────┬──────────────────────────────────────────────────────────────────╮

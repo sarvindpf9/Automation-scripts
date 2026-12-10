@@ -1,0 +1,25 @@
+#cloud-config
+users:
+  - name: admin
+    ssh-authorized-keys:
+      - ${jsonencode(admin_ssh_key)}
+    lock_passwd: false
+  - name: linuxadmin
+    ssh-authorized-keys:
+      - ${jsonencode(linux_admin_ssh_key)}
+    lock_passwd: false
+
+write_files:
+  - path: /opt/sonus/conf/userData.json
+    content: |
+      ${user_data_json}
+  # Applies pkt0/pkt1 IPs by MAC; per-boot so it also survives reboots.
+  - path: /var/lib/cloud/scripts/per-boot/10-pkt-ip.sh
+    permissions: "0755"
+    content: |
+      ${indent(6, pkt_ip_script)}
+%{ if is_active ~}
+
+bootcmd:
+  - /opt/sonus/bin/configureSecondaryDisk.sh -a
+%{ endif ~}

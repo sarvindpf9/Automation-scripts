@@ -1,0 +1,80 @@
+parameters:
+  # System Settings
+  image: sbc-V10.01.05R011-connexip-os_10.00.02-R009_96_amd64.qcow2
+  flavor: gpu_nic_passthrough-2
+  security_group: allow_all
+  sbc_system_name: wl5p9sbcb
+  personality: isbc
+  sbc_ceMode: sbc
+  enableREST: enabled
+  enableCoreEMA: enabled
+  enableTS: enabled
+  enableERE: disabled
+  cinder_volume_size: 300
+  cinder_boot_volume_size: 100
+  
+
+  # Instance Names
+  sbc_active_name: wl5p9sbcb1
+  sbc_standby_name: wl5p9sbcb2
+
+  # Private Networks
+  provider_network_mgt0: f32218d5-07c6-4188-9ab6-22ce059f08a3
+  provider_network_ha: 238fa65b-c92b-45eb-8270-d08d785ac594
+  provider_network_pkt0: 112b287b-7f29-43aa-a1f8-883e64dd4fc0
+  provider_network_pkt1: dcb9ef71-492e-437e-9813-a56ca9350f76 
+
+  ## Private Subnets
+  #private_subnet_mgt0: 2ee48804-5f5b-4629-80bc-fc648a99d191
+  #private_subnet_ha: 21306b94-cf64-4055-b14e-2419ea7ebfd2
+  #private_subnet_pkt0: 11e52636-6415-4340-ba42-25c78d6c998e
+  #private_subnet_pkt1: 96775706-37e0-4b0b-96e7-e4a20d9d5396
+
+  # MGT0 Settings
+  isDhcpEnabledOnMgt0: False
+  mgt0Gateway: 10.10.154.1
+  mgt0SubnetPrefix: 24
+
+  # HA0 Settings
+  isDhcpEnabledOnHa0: False
+  ha0Gateway: 10.10.169.1
+  ha0SubnetPrefix: 24
+
+  # PKT0 Settings
+  isDhcpEnabledOnPkt0: False
+  pkt0Gateway: 10.10.190.1
+  pkt0SubnetPrefix: 24
+  vlanIdPkt0: 190
+
+  # PKT1 Settings
+  isDhcpEnabledOnPkt1: False
+  pkt1Gateway: 10.10.191.1
+  pkt1SubnetPrefix: 24
+  vlanIdPkt1: 191
+
+  # Active Instance IPs
+  mgt0IPAddressActive: 10.10.154.107
+  ha0IPAddressActive: 10.10.169.30
+  pkt0IPAddressActive: 10.10.190.30
+  pkt1IPAddressActive: 10.10.191.30
+
+  # Standby Instance IPs
+  mgt0IPAddressStandby: 10.10.154.108
+  ha0IPAddressStandby: 10.10.169.31
+  pkt0IPAddressStandby: 10.10.190.31
+  pkt1IPAddressStandby: 10.10.191.31
+  
+  pkt0VirtualIpAddress: 10.10.190.32
+  pkt1VirtualIpAddress: 10.10.191.32
+
+  # EMS Settings
+  ems_user_name: restuser
+  ems_password: sonus123
+  ems_fqdn: null
+  ems_ip_1: 10.10.11.90
+  ems_ip_2: 10.10.154.71
+  cluster_id: f9vc9-0yjlp-2uatn-uvp2mbhd
+
+  # SSH Keys (REQUIRED)
+  adminSshKey: ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCm5kVslt3RYeJ+C5K1S1Xic5R3vAzfLMg02p0UYQJcX6RTJq6OIdxztmlyy/74AAPdJweLtlO6c2vcPPrrQjdMjsb1hL4KJ1B6bEx9uCSDQyjBXJwM1vUVHkIYehQPWco9rDbjXljXJ3YeJ8qV7pSYlaBvg5//aoDhj9lF0xfCdnw6setbSBIO1SbhVgkOlxNg3LcNiOmZxz51osHQdBQ0g3jvo3LQCtwJnFixGmON4moQBFgUy7TGYQjNYm7JP5ly9tJqSeB3UPl681lG7wFd9tRZw9J8pDQ9xq5/92sLwLV8UvJ4JPFDj3fXWcu6d0WfYM6KnChS/r9Konj/Jsy+AWKcrt/csnx/51Dq6TXl85oEhROP+HYwzhCXYues0be6ULO6oAmzZ//nm0nGb1lSO7Uup0Y6TZDkC2+t+A+GPii65VZvrgyxV7bYqG++ub9Jv8lau4V4s55L1PNIFScb6DHhprxdhfkI8xNqa/pUc0JRjQoejv77Ok0PP0N/stE= p9admin@wl5p9poc-gpu1
+  linuxAdminSshKey: ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCm5kVslt3RYeJ+C5K1S1Xic5R3vAzfLMg02p0UYQJcX6RTJq6OIdxztmlyy/74AAPdJweLtlO6c2vcPPrrQjdMjsb1hL4KJ1B6bEx9uCSDQyjBXJwM1vUVHkIYehQPWco9rDbjXljXJ3YeJ8qV7pSYlaBvg5//aoDhj9lF0xfCdnw6setbSBIO1SbhVgkOlxNg3LcNiOmZxz51osHQdBQ0g3jvo3LQCtwJnFixGmON4moQBFgUy7TGYQjNYm7JP5ly9tJqSeB3UPl681lG7wFd9tRZw9J8pDQ9xq5/92sLwLV8UvJ4JPFDj3fXWcu6d0WfYM6KnChS/r9Konj/Jsy+AWKcrt/csnx/51Dq6TXl85oEhROP+HYwzhCXYues0be6ULO6oAmzZ//nm0nGb1lSO7Uup0Y6TZDkC2+t+A+GPii65VZvrgyxV7bYqG++ub9Jv8lau4V4s55L1PNIFScb6DHhprxdhfkI8xNqa/pUc0JRjQoejv77Ok0PP0N/stE= p9admin@wl5p9poc-gpu1

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Rendered by Terraform. Assigns IPs to the PCI-passthrough pkt NICs by MAC
+# (kernel interface names are not stable across passthrough devices).
+set -eu
+
+rc=0
+
+apply_ip() {
+  want_mac="$1"; cidr="$2"; label="$3"
+  for dev in /sys/class/net/*; do
+    [ -r "$dev/address" ] || continue
+    [ "$(cat "$dev/address")" = "$want_mac" ] || continue
+    ifname="$(basename "$dev")"
+    ip link set dev "$ifname" up
+    # 'replace' is idempotent across per-boot runs
+    ip addr replace "$cidr" dev "$ifname"
+    echo "$label: $cidr applied on $ifname ($want_mac)"
+    return 0
+  done
+  echo "$label: no NIC with MAC $want_mac found" >&2
+  return 1
+}
+
+%{ for p in pkt_interfaces ~}
+apply_ip "${p.mac}" "${p.cidr}" "${p.name}" || rc=1
+%{ endfor ~}
+
+exit "$rc"

@@ -1,0 +1,1213 @@
+heat_template_version: 2015-04-30
+description: Template to setup and deploy 1x1 HA vSBC compute instances
+
+##################################################################################################
+# 1. Sample Environment content to be sourced with this template:
+#
+#    parameters:
+#
+#      # System Settings
+#      image:           myImage
+#      flavor:          cloudSBC.lite
+#      security_group:  vSBC_security_group
+#
+#      # Private Network Settings
+#      provider_network_mgt0: mgt0
+#      provider_network_ha:   ha0
+#      provider_network_pkt0: pkt0
+#      provider_network_pkt1: pkt1
+#
+# 2. To Enable/Disable SR-IOV on any interface, search for '<interfaceName> EDIT:'
+#    and follow instructions there
+#
+#    E.g. To Enable SRIOV on Packet Port 0 (pkt0):
+#         Search for: 'pkt0 EDIT:' (without quotes)
+#         (Replace pkt0 with mgt0, ha0 or pkt1 as applicable)
+#
+#    Sample code segment:
+#      # pkt0 EDIT: Below line:
+#      #   SR-IOV support:    uncomment
+#      #   No SR-IOV support: comment
+#      #binding:vnic_type: direct
+#
+#
+# 3. Additional private IPs will be queried by the template when launched as a comma-separeted input. 
+#    These IP addresses will be queried inside template at multiple places, and the procedure for the same is given in next point.
+#    Make sure that the comma-separated input doesn't have spaces between them. That would lead to template-load error.
+#
+# 4. Procedure for adding additional IP address to ports.
+#
+#    This involves the following steps which are described in detail below:
+#       - Private port creation and 
+#       - Meta data update.
+#
+#    Procedure:
+#
+#    a) Search for the tags "EDIT_PRIVATE_PORT_CREATION_PKT0" and "EDIT_PRIVATE_PORT_CREATION_PKT1"
+#       * Add additional IP address to the PKT ports by uncommenting out
+#         "- ip_address:" parameters and query the IP address from the list input as give below:
+#
+#         - ip_address: {get_param: [pktXAdditionalIPs,0]}
+#
+#       * Where X : { 0 for Pkt0, 1 for Pkt1 }
+#
+#       * Repeat this multiple times based on number
+#         of IP addresses to be assigned to the port
+#
+#    b) Appending Metadata content of server above the section METADATA_APPEND_ABOVE.
+#
+#         ALT_PKTX_01: { "IFName": "YYY", "IP": {get_param: [pktXAdditionalIPs,0]}}
+#
+#         * Where:
+#          - X can be 0 or 1.
+#          - ALT_PKTX_01 can be replaced with any valid name for alternate IP.
+#          - YYY is the corresponding IF name of PKT port. Eg: IF2 for Pkt0
+#
+##################################################################################################
+
+parameter_groups:
+- label: System Settings
+  description: System Level Settings
+  parameters:
+  - image
+  - flavor
+  - security_group
+  - sbc_system_name
+  - personality
+  - enableREST
+  - enableCoreEMA
+  - enableTS
+  - enableERE
+  - cinder_boot_volume_size
+  - cinder_volume_size
+  - tipc_id
+  - addHaIPSuffix
+ 
+- label: Instance Specific Settings
+  description: Instance Specific Settings
+  parameters:
+  - sbc_active_name
+  - sbc_standby_name
+    
+- label: Network Settings
+  description: Network Settings
+  parameters:
+  - provider_network_mgt0
+  - provider_network_ha
+  - provider_network_pkt0
+  - provider_network_pkt1
+  # - provider_network_pkt0S
+  # - provider_network_pkt1S
+  
+- label: mgt0 DHCP Settings
+  description: DHCP Settings for Management Port
+  parameters:
+  - isDhcpEnabledOnMgt0
+  - mgt0IPAddressActive
+  - mgt0IPAddressStandby
+  - mgt0SubnetPrefix
+  - mgt0Gateway
+
+- label: ha0 DHCP Settings
+  description: DHCP Settings for High Availability Port
+  parameters:
+  - isDhcpEnabledOnHa0
+  - ha0IPAddressActive
+  - ha0IPAddressStandby
+  - ha0SubnetPrefix
+  - ha0Gateway
+
+- label: pkt0 DHCP Settings
+  description: DHCP Settings for Packet Port 0
+  parameters:
+  - isDhcpEnabledOnPkt0
+  - pkt0IPAddressActive
+  - pkt0IPAddressStandby
+  - pkt0SubnetPrefix
+  - pkt0Gateway
+  #- vlanIdPkt0
+  #- pkt0AdditionalIPs
+
+- label: pkt1 DHCP Settings
+  description: DHCP Settings for Packet Port 1
+  parameters:
+  - isDhcpEnabledOnPkt1
+  - pkt1IPAddressActive
+  - pkt1IPAddressStandby
+  - pkt1SubnetPrefix
+  - pkt1Gateway
+ # - vlanIdPkt1
+ # - pkt1AdditionalIPs
+
+- label: Fixed IP address on Virtual Ports
+  description: IP address of the Corresponding non-DHCP Virtual Ports
+  parameters:
+  - pkt0VirtualIpAddress
+  - pkt1VirtualIpAddress
+    
+- label: EMS Settings
+  description: EMS Settings
+  parameters:
+  - ems_user_name
+  - ems_password
+  - ems_fqdn
+  - ems_ip_1
+  - ems_ip_2
+  - cluster_id
+  - download_config
+    
+- label: GPU Settings
+  description: GPU Settings
+  parameters:
+  - useGpuForTranscoding
+
+- label: SBC Login Credentials
+  description: SBC Login input - ssh key or password
+  parameters:
+  - adminSshKey
+  - linuxAdminSshKey
+    
+
+parameters:
+
+############################
+# System Level Settings
+############################
+
+  image:
+    type: string
+    label: Image Name
+    description: Image to be used for launching the instance(s)
+    #constraints:
+    #  - custom_constraint: 'glance.image'
+
+  flavor:
+    type: string
+    label: Flavor
+    description: Flavor to be used for instance(s)
+    #constraints:
+    #  - custom_constraint: 'nova.flavor'
+
+  security_group:
+    type: string
+    label: Security Group
+    description: Security group of instance(s)
+
+  sbc_system_name:
+    type: string
+    label: SBC System Name
+    description: SBC system name
+    constraints:
+      - length: { min: 0, max: 26 }
+        description: "Enter valid system name. Length of this string should be less than 26"
+      - allowed_pattern: "^[A-Za-z]{1}[-A-Za-z0-9]*[A-Za-z0-9]{1}$"
+        description: "Enter valid system name. Regex: ^[A-Za-z]{1}[-A-Za-z0-9]*[A-Za-z0-9]{1}$ "
+  
+  personality:
+    type: string
+    label: SBC Personality Type
+    description: Configures SBC instance to be Signaling,Media or Integrated node.
+    default: isbc
+    constraints:
+      - allowed_values: [ssbc,msbc,isbc]
+
+  enableREST:
+    type: string
+    label: enableREST
+    description: enable/disable Ema REST component
+    default: enabled
+    constraints:
+      - allowed_values: [enabled, disabled]
+
+  enableCoreEMA:
+    type: string
+    label: enableCoreEMA
+    description: enable/disable Ema Core component
+    default: enabled
+    constraints:
+      - allowed_values: [enabled, disabled]
+
+  enableTS:
+    type: string
+    label: enableTS
+    description: enable/disable Ema Troubleshooting component
+    default: enabled
+    constraints:
+      - allowed_values: [enabled, disabled]
+
+  enableERE:
+    type: string
+    label : enableERE
+    description: enable/disable ERE
+    default: disabled
+    constraints:
+      - allowed_values: [enabled, disabled]
+
+  cinder_volume_size:
+    type: string
+    label: Cinder Volume Size for DRBD disk
+    description: Cinder Volume Size in GB to be used for DRBD disk
+    default: 300
+
+  cinder_boot_volume_size:
+    type: string
+    label: Cinder Boot Volume Size
+    description: Cinder Boot Volume Size in GB
+    default: 100
+
+  tipc_id:
+    type: string
+    label: Unique ID for TIPC communication
+    description: Unique ID for TIPC communication (should be unique across redundancy groups)
+    default: 1501
+    
+  addHaIPSuffix:
+    type: string
+    label: addHaIPSuffix
+    description: appends HA IP to system name if set to True.
+    default: True
+    constraints:
+      - allowed_values: [True,False]
+          
+############################
+# Network Settings
+############################
+
+  provider_network_mgt0:
+    type: string
+    label: Management Port Provider Network Name or ID
+    description: Name/ID of private network for mgt0.
+
+  provider_network_ha:
+    type: string
+    label: HA Port Private Network Name or ID
+    description: Name/ID of private network for ha0.
+
+  provider_network_pkt0:
+    type: string
+    label: Packet Port 0 Network Name or ID
+    description: Name/ID of private network for pkt0.
+
+  provider_network_pkt1:
+    type: string
+    label: Packet Port 1 Network Name or ID
+    description: Name/ID of private network for pkt1.
+
+  # provider_network_pkt0S:
+    # type: string
+    # label: Packet Port 0 Network Name or ID
+    # description: Name/ID of private network for pkt0.
+
+  # provider_network_pkt1S:
+    # type: string
+    # label: Packet Port 1 Network Name or ID
+    # description: Name/ID of private network for pkt1.
+      
+###########################################################
+# VLAN ID PKT interfaces
+# Keeping it a string value instead of integer, as we need
+# to support None value
+###########################################################
+
+  vlanIdPkt0:
+    type: string
+    label: Packet Port 0 VLAN ID
+    description: Packet Port 0 VLAN ID
+    default : 3142
+
+  vlanIdPkt1:
+    type: string
+    label: Packet Port 1 VLAN ID
+    description: Packet Port 1 VLAN ID
+    default : 3143
+
+############################
+# Instance Specific Settings
+############################
+  sbc_active_name:
+    type: string
+    label: SBC (Assigned) Active Instance Name
+    description: SBC active instance name.
+    constraints:
+      - length: { min: 0, max: 63 }
+        description: "Enter valid active instance name. Length of this string should be less than 63"
+      - allowed_pattern: "^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$"
+        description: "Enter valid active instance name. Regex: ^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$ "
+
+  sbc_standby_name:
+    type: string
+    label: SBC (Assigned) Standby Instance Name
+    description: SBC standby instance name.
+    constraints:
+      - length: { min: 0, max: 63 }
+        description: "Enter valid standby instance name. Length of this string should be less than 63"
+      - allowed_pattern: "^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$"
+        description: "Enter valid standby instance name. Regex: ^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$ "
+
+  sbc_ceMode:
+    type: string
+    label: SBC Configured CE Mode
+    description: SBC Configured CE Mode.
+    default: "sbc"
+    constraints:
+      - length: { min: 0, max: 8 }
+        description: "Enter valid instance mode. Role can be sbc"
+      - allowed_pattern: "^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$"
+        description: "Enter valid instance role. Regex: ^[A-Za-z]{1}[-A-Za-z0-9.]*[A-Za-z0-9]{1}$ "
+      - allowed_values: [sbc]
+
+################
+# EMS Settings
+################
+  ems_user_name:
+    type: string
+    label: EMS User Name
+    description: User name for registering with EMS
+    default: "None"
+
+  ems_password:
+    type: string
+    label: EMS Password
+    description: EMS registration password
+    hidden: true
+    default: "None"
+
+  ems_fqdn:
+    type: string
+    label: EMS FQDN
+    description: EMS Fully Qualified Domain Name - e.g. instance1._ems._tcp.example.com (No quotes required)
+    default: ""
+
+  ems_ip_1:
+    type: string
+    label: EMS IP 1
+    description: EMS IP Address 1 - e.g. 10.52.13.40 (No quotes required)
+    default: ""
+
+  ems_ip_2:
+    type: string
+    label: EMS IP 2
+    description: EMS IP Address 2 - e.g. 51.12.30.24 (No quotes required)
+    default: ""
+
+  cluster_id:
+    type: string
+    label: Cluster ID
+    description: Cluster/VNF ID value from EMS Cluster Mgmt.
+    default: ""
+
+  download_config:
+    type: string
+    label: Download Configuration from EMS
+    description: Download Configuration from EMS
+    default: True
+    constraints:
+      - allowed_values: [True,False]
+
+#################
+# ACTIVE INSTANCE
+#################
+##################################
+# IP address of the Non-DHCP ports
+##################################
+  mgt0IPAddressActive:
+    type: string
+    label: Management Port 0 IP Address (Active Instance)
+    description: IP address for mgt0 port on Active instance
+
+  # MGT1_EDIT: UNCOMMENT below lines to configure mgt1 interface
+  #mgt1IPAddressActive:
+  #  type: string
+  #  label: Management Port 1 IP Address (Active Instance)
+  #  description: IP address for mgt1 port on Active instance
+
+  ha0IPAddressActive:
+    type: string
+    label: High Availability Port IP Address (Active Instance)
+    description: IP address for ha0 port on Active instance
+
+  pkt0IPAddressActive:
+    type: string
+    label: Packet Port 0 IP Address (Active Instance)
+    description: IP address for pkt0 port on Active instance
+
+  pkt1IPAddressActive:
+    type: string
+    label: Packet Port 1 IP Address (Active Instance)
+    description: IP address for pkt1 port on Active instance
+
+##################
+# STANDBY INSTANCE
+##################
+##################################
+# IP address of the Non-DHCP ports
+##################################
+  mgt0IPAddressStandby:
+    type: string
+    label: Management Port 0 IP Address (Standby Instance)
+    description: IP address for mgt0 port on Standby instance
+
+  # MGT1_EDIT: UNCOMMENT below lines to configure mgt1 interface
+  #mgt1IPAddressStandby:
+  #  type: string
+  #  label: Management Port 1 IP Address (Standby Instance)
+  #  description: IP address for mgt1 port on Standby instance
+
+  ha0IPAddressStandby:
+    type: string
+    label: High Availability Port IP Address (Standby Instance)
+    description: IP address for ha0 port on Standby instance
+
+  pkt0IPAddressStandby:
+    type: string
+    label: Packet Port 0 IP Address (Standby Instance)
+    description: IP address for pkt0 port on Standby instance
+
+  pkt1IPAddressStandby:
+    type: string
+    label: Packet Port 1 IP Address (Standby Instance)
+    description: IP address for pkt1 port on Standby instance
+    
+##########################
+# VIRTUAL PORTS IP ADDRESS
+##########################
+  pkt0VirtualIpAddress:
+    type: string
+    label: Virtual IP for Packet Port 0
+    description: Virtual IP Address to be Assigned on Packet Port 0
+
+  pkt1VirtualIpAddress:
+    type: string
+    label: Virtual IP for Packet Port 1
+    description: Virtual IP Address to be Assigned on Packet Port 1
+    
+####################################
+# Netmask for each Non-DHCP networks
+####################################
+  mgt0SubnetPrefix:
+    type: string
+    label: Management Port Subnet Prefix
+    description: Subnet Prefix for mgt0 port. Provide prefix values in following manner - PrefixV4,PrefixV6
+    default : 24
+
+  ha0SubnetPrefix:
+    type: string
+    label: High Availability Port Subnet Prefix
+    description: Subnet Prefix for ha0 port
+    default : 24
+
+  pkt0SubnetPrefix:
+    type: string
+    label: Packet Port 0 Subnet Prefix. Provide prefix values in following manner - PrefixV4,PrefixV6
+    description: Subnet Prefix for pkt0 port
+    default : 24
+
+  pkt1SubnetPrefix:
+    type: string
+    label: Packet Port 1 Subnet Prefix. Provide prefix values in following manner - PrefixV4,PrefixV6
+    description: Subnet Prefix for pkt1 port
+    default : 24
+
+###############################
+# Non DHCP Network's gateway IP
+###############################
+# comma_delimited_list
+
+  mgt0Gateway:
+    type: string
+    label: Management Port Gateway IP
+    description: Gateway IP Address for mgt0 port. Provide gateway address in following manner - IPV4,IPV6
+
+  ha0Gateway:
+    type: string
+    label: High Availability Port Gateway IP
+    description: Gateway IP Address for ha0 port
+
+  pkt0Gateway:
+    type: string
+    label: Packet Port 0 Gateway IP
+    description: Gateway IP Address for pkt0 port. Provide gateway address in following manner - IPV4,IPV6
+
+  pkt1Gateway:
+    type: string
+    label: Packet Port 1 Gateway IP
+    description: Gateway IP Address for pkt1 port. Provide gateway address in following manner - IPV4,IPV6 
+
+###############################
+# DHCP flags
+###############################
+
+  isDhcpEnabledOnMgt0:
+    type: string
+    label: Is DHCP enabled on Mgt0 Subnet?
+    description: Is DHCP enabled on Mgt0 Subnet?
+    default : False
+    constraints:
+      - allowed_values: [True,False]
+
+  isDhcpEnabledOnHa0:
+    type: string
+    label: Is DHCP enabled on Ha0 Subnet?
+    description: Is DHCP enabled on Ha0 Subnet?
+    default : False
+    constraints:
+      - allowed_values: [True,False]
+
+  isDhcpEnabledOnPkt0:
+    type: string
+    label: Is DHCP enabled on Pkt0 Subnet?
+    description: Is DHCP enabled on Pkt0 Subnet?
+    default : False
+    constraints:
+      - allowed_values: [True,False]
+
+  isDhcpEnabledOnPkt1:
+    type: string
+    label: Is DHCP enabled on Pkt1 Subnet?
+    description: Is DHCP enabled on Pkt1 Subnet?
+    default : False
+    constraints:
+      - allowed_values: [True,False]
+
+###################
+# Alternate IP list
+###################
+
+  # pkt0AdditionalIPs:
+    # type: string
+    # label: comma separated list of alternate IPs for pkt0
+    # description: comma separated list of alternate IPs for pkt0
+
+  # pkt1AdditionalIPs:
+    # type: comma_delimited_list
+    # label: comma separated list of alternate IPs for pkt1
+    # description: comma separated list of alternate IPs for pkt1
+
+############################
+# GPU Settings
+############################
+  useGpuForTranscoding:
+    type: string
+    label: Use GPU for transcoding. Flavor should contain GPU PCI alias.
+    description: Use GPU for transcoding. Activate GPU profile. Flavor should contain GPU PCI alias.
+    default: false
+    constraints:
+      - allowed_values: [false,true]
+
+###############################
+# SBC login credentials
+###############################
+
+  adminSshKey:
+    type: string
+    label: adminSshKey
+    description: public key to login to SBC CLI as admin user
+
+  linuxAdminSshKey:
+    type: string
+    label: linuxAdminSshKey
+    description: public key to login to SBC shell as linuxadmin user
+
+  #PASSWORD_EDIT
+  #adminPassword:
+  #  type: string
+  #  label: adminPasswordHash
+  #  description: password hash to login to SBC CLI as admin user
+  #  default : "*"
+
+  #linuxAdminPassword:
+  #  type: string
+  #  label: linuxAdminPasswordHash
+  #  description: password hash to login to SBC shell as linuxadmin user
+  #  default : "*"
+
+
+# Resource definitions for all openstack objects to be configured during
+# template execution
+resources:
+
+  # Create standby vSBC instance
+  vSBC_STANDBY:
+    depends_on: [cinder_boot_volume_standby]
+    type: OS::Nova::Server
+    properties:
+      name: { list_join: ['-', [ { get_param: "OS::stack_name" }, '2']] }
+      # For using Cinder for boot, uncomment below line and comment "image:" line
+      block_device_mapping_v2: [{ device_name: "vda", volume_id : { get_resource : cinder_boot_volume_standby }, delete_on_termination : "true" }]
+      flavor: { get_param: flavor }
+      config_drive: True
+      availability_zone: wl5-gpu-cl2
+
+      # Attach previously created network ports to the instance
+      networks:
+        - port: { get_resource: mgt0_port2 }
+        - port: { get_resource: ha0_port2 }
+        - port: { get_resource: pkt0_port2 }
+        - port: { get_resource: pkt1_port2 }
+        # - port: { get_resource: pkt0S_port2 }
+        # - port: { get_resource: pkt1S_port2 }        
+
+      # Publish the assigned floating IP addresses with appended subnet mask to the openstack metadata service.
+      # Subnet prefix for floating ips not used - hard coded to 32 for consistencey.
+      metadata:
+        IF0:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "DHCP": "$dhcp_flag",
+                   "GWV4": "$gateway_ip_v4", 
+                   "IPV4": "$ip_address_v4"
+                 }
+               params:
+                 $port_name:  "Mgt0"
+                 $dhcp_flag:  { get_param: isDhcpEnabledOnMgt0}
+                 $gateway_ip_v4: { get_param: mgt0Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: mgt0IPAddressStandby}, { get_param: mgt0SubnetPrefix}]] }
+
+        IF1:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "DHCP": "$dhcp_flag",
+                   "GW$ip_version": "$gateway_ip", 
+                   "IP$ip_version": "$ip_address"
+                 }
+               params:
+                 $port_name:  "Ha0"
+                 $dhcp_flag:  { get_param: isDhcpEnabledOnHa0}
+                 $ip_version: "V4"
+                 $gateway_ip: { get_param: ha0Gateway }
+                 $ip_address: { list_join: ['/', [ { get_param: ha0IPAddressStandby }, { get_param: ha0SubnetPrefix}]] }
+   
+
+        IF2:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "GWV4": "$gateway_ip_v4", 
+                   "IPV4": "$ip_address_v4",
+                   "VlanId": "$vlan_id"
+                 }
+               params:
+                 $port_name:  "Pkt0"
+                 $gateway_ip_v4: { get_param: pkt0Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: pkt0VirtualIpAddress }, { get_param: pkt0SubnetPrefix}]] }
+                 $vlan_id:    { get_param: vlanIdPkt0 }
+
+        IF3:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "GWV4": "$gateway_ip_v4",
+                   "IPV4": "$ip_address_v4",
+                   "VlanId": "$vlan_id"
+                 }
+               params:
+                 $port_name:  "Pkt1"
+                 $gateway_ip_v4: { get_param: pkt1Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: pkt1VirtualIpAddress }, { get_param: pkt1SubnetPrefix}]] }
+                 $vlan_id:    { get_param: vlanIdPkt1 }
+
+        ClusterIp: { get_attr: [ha0_port1, fixed_ips, 0, ip_address]}                 
+                 
+        # PKT0_ALT_01: { "IFName": "IF2", "IP": {get_param: pkt0AdditionalIPs} }
+        # PKT1_ALT_01: { "IFName": "IF3", "IP": {get_param: [pkt1AdditionalIPs,0]} }
+        # PKT1_ALT_02: { "IFName": "IF3", "IP": {get_param: [pkt1AdditionalIPs,1]} }
+
+      # Set the format to RAW to pass data directly as userdata set the floating and virtual IP counts
+      user_data_format: RAW
+      user_data:
+        str_replace:
+          template: |
+                #cloud-config
+                users:
+                    - name: admin
+                      ssh-authorized-keys: 
+                                 - $adminSshKey 
+                      lock_passwd: false
+                    - name: linuxadmin
+                      ssh-authorized-keys:
+                                 - $linuxAdminSshKey
+                      lock_passwd: false
+                
+                #PASSWORD_EDIT
+                #runcmd:
+                    #- usermod -p '$adminPassword' admin
+                    #- usermod -p '$linuxAdminPassword' linuxadmin
+
+                write_files:
+                -   content: |
+                        {
+                          "CERole"                  : "STANDBY",
+                          "CEMode"                  : "$ce_mode",
+                          "CEName"                  : "$ce_name",
+                          "SystemName"              : "$system_name",
+                          "SbcPersonalityType"      : "$personality",
+                          "SbcHaMode"                : "1to1",
+                          "enableREST"              : "$enableREST",
+                          "enableCoreEMA"           : "$enableCoreEMA",
+                          "enableTS"                : "$enableTS",
+                          "enableERE"               : "$enableERE",
+                          "PeerCEName"              : "$peer_name",
+                          "PeerCEHa0IPv4Prefix"     : "24",
+                          "PeerCEHa0IPv4Address"    : "$peer_ipv4_ha0",
+                          "PeerCEMgt0IPv4Prefix"    : "24",
+                          "PeerCEMgt0IPv4Address"   : "$peer_ipv4_mgt0",
+                          "UseGpuForTranscoding"    : "$gpu_flag",
+                          "EmsUsername"             : "$ems_user_name",
+                          "EmsPassword"             : "$ems_password",
+                          "EmsFqdn"                 : "$ems_fqdn",
+                          "EmsIP"                   : [ "$ems_ip_1", "$ems_ip_2" ],
+                          "EmsDownloadConfig"       : "$downloadConfig",
+                          "EmsPrivateNodeParameters": { "cluster_id": "$cluster_id" , "vnfc_id": "$vnfc_id" },
+                          "TipcID"                  : "$tipc_id",
+                          "addHaIPSuffix"           : "$addHaIPSuffix",
+                          "oldToNewHostnameMap"     : { "sbc1_oldHostname": "sbc1_newHostnameWithOrWithoutHaIp",
+                                                        "sbc2_oldHostname": "sbc2_newHostnameWithOrWithoutHaIp"
+                                                       }
+                        }
+                    path: /opt/sonus/conf/userData.json              
+
+          params:
+              $ce_name:          { get_param: sbc_standby_name }
+              $ce_mode:          { get_param: sbc_ceMode }
+              $system_name:      { get_param: sbc_system_name }
+              $personality:      { get_param: personality }
+              $enableREST:       { get_param: enableREST }
+              $enableCoreEMA:    { get_param: enableCoreEMA }
+              $enableTS:         { get_param: enableTS }
+              $enableERE:        { get_param: enableERE }
+              $peer_name:        { get_param: sbc_active_name }
+              $peer_ipv4_ha0:    { get_attr: [ha0_port1, fixed_ips, 0, ip_address] }
+              $peer_ipv4_mgt0:   { get_attr: [mgt0_port1, fixed_ips, 0, ip_address] }
+              $ems_user_name:    { get_param: ems_user_name }
+              $ems_password:     { get_param: ems_password }
+              $ems_fqdn:         { get_param: ems_fqdn }
+              $ems_ip_1:         { get_param: ems_ip_1 }
+              $ems_ip_2:         { get_param: ems_ip_2 }
+              $cluster_id:       { get_param: cluster_id }
+              $downloadConfig:   { get_param: download_config }
+              $vnfc_id:          { list_join: ['-', [ { get_param: "OS::stack_name" }, { get_param: cluster_id }, '2']] }
+              $adminSshKey:           { get_param: adminSshKey }
+              $linuxAdminSshKey:      { get_param: linuxAdminSshKey }
+              #PASSWORD_EDIT
+              #$adminPassword:         { get_param: adminPassword }
+              #$linuxAdminPassword:    { get_param: linuxAdminPassword }
+              $gpu_flag:              { get_param: useGpuForTranscoding }
+              $tipc_id:              { get_param: tipc_id }
+              $addHaIPSuffix:  { get_param: addHaIPSuffix }
+                  
+  # Create active vSBC instance
+  vSBC_ACTIVE:
+    depends_on: [cinder_boot_volume_active]
+    type: OS::Nova::Server
+    properties:
+      name: { list_join: ['-', [ { get_param: "OS::stack_name" }, '1']] }
+      # For using Cinder for boot, uncomment below line and comment "image:" line
+      block_device_mapping_v2: [{ device_name: "vda", volume_id : { get_resource : cinder_boot_volume_active }, delete_on_termination : "true" }]
+      flavor: { get_param: flavor }
+      config_drive: True
+      availability_zone: wl5-gpu-cl2
+
+      # Attach previously created network ports to the instance
+      networks:
+        - port: { get_resource: mgt0_port1 }
+        - port: { get_resource: ha0_port1 }
+        - port: { get_resource: pkt0_port1 }
+        - port: { get_resource: pkt1_port1 }
+        # - port: { get_resource: pkt0S_port1 }
+        # - port: { get_resource: pkt1S_port1 }        
+
+      # Publish the assigned floating IP addresses with appended subnet mask to the openstack metadata service.
+      # Subnet prefix for floating ips not used - hard coded to 32 for consistencey.
+      metadata:
+        IF0:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "DHCP": "$dhcp_flag",
+                   "GWV4": "$gateway_ip_v4", 
+                   "IPV4": "$ip_address_v4"
+                 }
+               params:
+                 $port_name:  "Mgt0"
+                 $dhcp_flag:  { get_param: isDhcpEnabledOnMgt0}
+                 $gateway_ip_v4: { get_param: mgt0Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: mgt0IPAddressActive}, { get_param: mgt0SubnetPrefix}]] }
+
+        IF1:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "DHCP": "$dhcp_flag",
+                   "GW$ip_version": "$gateway_ip", 
+                   "IP$ip_version": "$ip_address"
+                 }
+               params:
+                 $port_name:  "Ha0"
+                 $dhcp_flag:  { get_param: isDhcpEnabledOnHa0}
+                 $ip_version: "V4"
+                 $gateway_ip: { get_param: ha0Gateway }
+                 $ip_address: { list_join: ['/', [ { get_param: ha0IPAddressActive }, { get_param: ha0SubnetPrefix}]] }
+   
+
+        IF2:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "GWV4": "$gateway_ip_v4", 
+                   "IPV4": "$ip_address_v4",
+                   "VlanId": "$vlan_id"
+                 }
+               params:
+                 $port_name:  "Pkt0"
+                 $gateway_ip_v4: { get_param: pkt0Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: pkt0VirtualIpAddress }, { get_param: pkt0SubnetPrefix}]] }
+                 $vlan_id:    { get_param: vlanIdPkt0 }
+
+        IF3:
+             str_replace:
+               template: |
+                 { "Port": "$port_name",
+                   "GWV4": "$gateway_ip_v4",
+                   "IPV4": "$ip_address_v4",
+                   "VlanId": "$vlan_id"
+                 }
+               params:
+                 $port_name:  "Pkt1"
+                 $gateway_ip_v4: { get_param: pkt1Gateway }
+                 $ip_address_v4: { list_join: ['/', [ { get_param: pkt1VirtualIpAddress }, { get_param: pkt1SubnetPrefix}]] }
+                 $vlan_id:    { get_param: vlanIdPkt1 }
+
+        ClusterIp: { get_attr: [ha0_port2, fixed_ips, 0, ip_address]}                 
+                 
+        # PKT0_ALT_01: { "IFName": "IF2", "IP": {get_param: pkt0AdditionalIPs} }
+        # PKT1_ALT_01: { "IFName": "IF3", "IP": {get_param: [pkt1AdditionalIPs,0]} }
+        # PKT1_ALT_02: { "IFName": "IF3", "IP": {get_param: [pkt1AdditionalIPs,1]} }
+
+      # Set the format to RAW to pass data directly as userdata set the floating and virtual IP counts
+      user_data_format: RAW
+      user_data:
+        str_replace:
+          template: |
+                #cloud-config
+                users:
+                    - name: admin
+                      ssh-authorized-keys: 
+                                 - $adminSshKey
+                      lock_passwd: false
+                    - name: linuxadmin
+                      ssh-authorized-keys:
+                                 - $linuxAdminSshKey
+                      lock_passwd: false
+                
+                #PASSWORD_EDIT
+                #runcmd:
+                    #- usermod -p '$adminPassword' admin
+                    #- usermod -p '$linuxAdminPassword' linuxadmin
+
+                write_files:
+                -   content: |
+                        {
+                          "CERole"                  : "ACTIVE",
+                          "CEMode"                  : "$ce_mode",
+                          "CEName"                  : "$ce_name",
+                          "SystemName"              : "$system_name",
+                          "SbcPersonalityType"      : "$personality",
+                          "SbcHaMode"                : "1to1",
+                          "enableREST"              : "$enableREST",
+                          "enableCoreEMA"           : "$enableCoreEMA",
+                          "enableTS"                : "$enableTS",
+                          "enableERE"               : "$enableERE",
+                          "PeerCEName"              : "$peer_name",
+                          "PeerCEHa0IPv4Prefix"     : "24",
+                          "PeerCEHa0IPv4Address"    : "$peer_ipv4_ha0",
+                          "PeerCEMgt0IPv4Prefix"    : "24",
+                          "PeerCEMgt0IPv4Address"   : "$peer_ipv4_mgt0",
+                          "UseGpuForTranscoding"    : "$gpu_flag",
+                          "EmsUsername"             : "$ems_user_name",
+                          "EmsPassword"             : "$ems_password",
+                          "EmsFqdn"                 : "$ems_fqdn",
+                          "EmsIP"                   : [ "$ems_ip_1", "$ems_ip_2" ],
+                          "EmsDownloadConfig"       : "$downloadConfig",
+                          "EmsPrivateNodeParameters": { "cluster_id": "$cluster_id" , "vnfc_id": "$vnfc_id" },
+                          "TipcID"                  : "$tipc_id",
+                          "addHaIPSuffix"           : "$addHaIPSuffix",
+                          "oldToNewHostnameMap"     : { "sbc1_oldHostname": "sbc1_newHostnameWithOrWithoutHaIp",
+                                                        "sbc2_oldHostname": "sbc2_newHostnameWithOrWithoutHaIp"
+                                                       }
+                        }
+                    path: /opt/sonus/conf/userData.json
+                bootcmd:
+                -   /opt/sonus/bin/configureSecondaryDisk.sh -a   
+
+          params:
+              $ce_name:        { get_param: sbc_active_name  }
+              $ce_mode:        { get_param: sbc_ceMode }
+              $system_name:    { get_param: sbc_system_name }
+              $personality:    { get_param: personality }
+              $enableREST:     { get_param: enableREST }
+              $enableCoreEMA:  { get_param: enableCoreEMA }
+              $enableTS:       { get_param: enableTS }
+              $enableERE:      { get_param: enableERE }
+              $peer_name:      { get_param: sbc_standby_name }
+              $peer_ipv4_ha0:  { get_attr: [ha0_port2, fixed_ips, 0, ip_address] }
+              $peer_ipv4_mgt0: { get_attr: [mgt0_port2, fixed_ips, 0, ip_address] }
+              $ems_user_name:  { get_param: ems_user_name }
+              $ems_password:   { get_param: ems_password }
+              $ems_fqdn:       { get_param: ems_fqdn }
+              $ems_ip_1:       { get_param: ems_ip_1 }
+              $ems_ip_2:       { get_param: ems_ip_2 }
+              $cluster_id:     { get_param: cluster_id }
+              $downloadConfig: { get_param: download_config }
+              $vnfc_id:        { list_join: ['-', [ { get_param: "OS::stack_name" }, { get_param: cluster_id }, '1']] }
+              $adminSshKey:           { get_param: adminSshKey }
+              $linuxAdminSshKey:      { get_param: linuxAdminSshKey }
+              #PASSWORD_EDIT
+              #$adminPassword:         { get_param: adminPassword }
+              #$linuxAdminPassword:    { get_param: linuxAdminPassword }
+              $gpu_flag:       { get_param: useGpuForTranscoding }
+              $tipc_id:              { get_param: tipc_id }
+              $addHaIPSuffix:  { get_param: addHaIPSuffix }
+                  
+
+  # Create the four required virtual nics (ports) to attach to virtual SBC instance 1
+
+  # Port Creation(ACTIVE)
+
+  mgt0_port1:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_mgt0 }
+      fixed_ips:
+        - ip_address: { get_param: mgt0IPAddressActive}
+
+      # mgt0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      security_groups:
+        - { get_param: security_group }
+
+  ha0_port1:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_ha }
+      fixed_ips:
+        - ip_address: { get_param: ha0IPAddressActive}
+
+      # ha0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+
+  # EDIT_PRIVATE_PORT_CREATION_PKT0
+  pkt0_port1:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_pkt0 }
+      fixed_ips:
+        - ip_address: { get_param: pkt0IPAddressActive }
+        #- ip_address: {get_param: pkt0AdditionalIPs}
+        #- ip_address: {get_param: [pkt0AdditionalIPs,1]}
+
+      # pkt0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      port_security_enabled: false
+      #security_groups:
+       # - { get_param: security_group }
+
+  # EDIT_PRIVATE_PORT_CREATION_PKT1
+  pkt1_port1:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_pkt1 }
+      fixed_ips:
+        - ip_address: { get_param: pkt1IPAddressActive }
+        #- ip_address: {get_param: [pkt1AdditionalIPs,0]}
+        #- ip_address: {get_param: [pkt1AdditionalIPs,1]}
+
+      # pkt1 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      port_security_enabled: false
+      #security_groups:
+       # - { get_param: security_group }           
+
+  # pkt0S_port1:
+    # type: OS::Neutron::Port
+    # properties:
+      # network: { get_param : provider_network_pkt0S }
+      # fixed_ips:
+       
+      # # pkt0 EDIT: Below line:
+      # #   SR-IOV support:    uncomment
+      # #   No SR-IOV support: comment
+      # binding:vnic_type: direct
+      # port_security_enabled: false
+      # security_groups:
+        # - { get_param: security_group }        
+        
+  # pkt1S_port1:
+    # type: OS::Neutron::Port
+    # properties:
+      # network: { get_param : provider_network_pkt1S }
+      # fixed_ips:
+       
+      # # pkt1 EDIT: Below line:
+      # #   SR-IOV support:    uncomment
+      # #   No SR-IOV support: comment
+      # binding:vnic_type: direct
+      # port_security_enabled: false
+      # security_groups:
+        # - { get_param: security_group }        
+        
+  # Port Creation(STANDBY)
+
+  mgt0_port2:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_mgt0 }
+      fixed_ips:
+        - ip_address: { get_param: mgt0IPAddressStandby }
+
+      # mgt0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      security_groups:
+        - { get_param: security_group }
+
+  ha0_port2:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_ha }
+      fixed_ips:
+        - ip_address: { get_param: ha0IPAddressStandby } 
+
+      # ha0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+
+  # EDIT_PRIVATE_PORT_CREATION_PKT0
+  pkt0_port2:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_pkt0 }
+      fixed_ips:
+        - ip_address: { get_param: pkt0IPAddressStandby }
+        #- ip_address: {get_param: pkt0AdditionalIPs20a7caa9-c14e-4e99-a7e6-1f10a2ba9ac6}
+        #- ip_address: {get_param: [pkt0AdditionalIPs,1]}
+
+      # pkt0 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      port_security_enabled: false
+      #security_groups:
+       # - { get_param: security_group }
+
+  # EDIT_PRIVATE_PORT_CREATION_PKT1
+  pkt1_port2:
+    type: OS::Neutron::Port
+    properties:
+      network: { get_param : provider_network_pkt1 }
+      fixed_ips:
+        - ip_address: { get_param: pkt1IPAddressStandby }
+        #- ip_address: {get_param: [pkt1AdditionalIPs,0]}
+        #- ip_address: {get_param: [pkt1AdditionalIPs,1]} 
+
+      # pkt1 EDIT: Below line:
+      #   SR-IOV support:    uncomment
+      #   No SR-IOV support: comment
+      #binding:vnic_type: direct
+      port_security_enabled: false
+      #security_groups:
+       # - { get_param: security_group }
+
+  # pkt0S_port2:
+    # type: OS::Neutron::Port
+    # properties:
+      # network: { get_param : provider_network_pkt0S }
+      # fixed_ips:
+       
+      # # pkt0 EDIT: Below line:
+      # #   SR-IOV support:    uncomment
+      # #   No SR-IOV support: comment
+      # binding:vnic_type: direct
+      # port_security_enabled: false
+      # security_groups:
+        # - { get_param: security_group }        
+        
+  # pkt1S_port2:
+    # type: OS::Neutron::Port
+    # properties:
+      # network: { get_param : provider_network_pkt1S }
+      # fixed_ips:
+       
+      # # pkt1 EDIT: Below line:
+      # #   SR-IOV support:    uncomment
+      # #   No SR-IOV support: comment
+      # binding:vnic_type: direct
+      # port_security_enabled: false
+      # security_groups:
+        # - { get_param: security_group }        
+
+  cinder_boot_volume_active:
+    type: OS::Cinder::Volume
+    deletion_policy: Delete
+    properties:
+      name: { list_join: ['-', [ { get_param: "OS::stack_name" }, 'active-root' ]] }
+      image: { get_param: image }          # <-- QCOW2 image
+      size: { get_param: cinder_boot_volume_size }
+  
+  cinder_boot_volume_standby:
+    type: OS::Cinder::Volume
+    deletion_policy: Delete
+    properties:
+      name: { list_join: ['-', [ { get_param: "OS::stack_name" }, 'standby-root' ]] }
+      image: { get_param: image }          # <-- SAME QCOW2 image
+      size: { get_param: cinder_boot_volume_size }
+     
+
+  active_volume:
+    type: OS::Cinder::Volume
+    deletion_policy: Delete
+    properties:
+      name: { list_join: ['-', [ { get_attr: [vSBC_ACTIVE, name] }, 'volume']] }
+      size: { get_param: cinder_volume_size }
+
+  active_volume_attachment:
+    type: OS::Cinder::VolumeAttachment
+    properties:
+      instance_uuid: { get_resource: vSBC_ACTIVE }
+      volume_id: { get_resource: active_volume }
+      mountpoint: /dev/vdb
+
+  standby_volume:
+    type: OS::Cinder::Volume
+    deletion_policy: Delete
+    properties:
+      name: { list_join: ['-', [ { get_attr: [vSBC_STANDBY, name] }, 'volume']] }
+      size: { get_param: cinder_volume_size }
+
+  standby_volume_attachment:
+    type: OS::Cinder::VolumeAttachment
+    properties:
+      instance_uuid: { get_resource: vSBC_STANDBY }
+      volume_id: { get_resource: standby_volume }
+      mountpoint: /dev/vdb
+          
+# output some stuff for debug
+outputs:
+  instance1_name:
+    description: Name of the instance
+    value: { get_attr: [vSBC_ACTIVE, name] }
+
+  instance2_name:
+    description: Name of the instance
+    value: { get_attr: [vSBC_STANDBY, name] }
