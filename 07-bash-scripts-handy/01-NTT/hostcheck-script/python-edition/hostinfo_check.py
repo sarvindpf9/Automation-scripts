@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import datetime as dt
 import grp
 import json
@@ -13,6 +14,8 @@ import socket
 import stat
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -47,9 +50,21 @@ SUPPORTED_ACTIONS = {
     "list-vm-mpath",
     "check-glance-mount",
     "check-control-plane",
+    "check-cpu-model",
 }
 
 REQUIRED_OPENSTACK_ENVIRONMENT = ("OS_USERNAME", "OS_PASSWORD", "OS_AUTH_URL")
+# Set by --insecure: skip TLS certificate verification for OpenStack/PCD API
+# calls (for example PCD CE with a self-signed certificate).
+OPENSTACK_INSECURE = False
+
+
+def openstack_command(*arguments: str) -> list[str]:
+    """Build an openstack CLI command, honouring --insecure."""
+
+    insecure = ["--insecure"] if OPENSTACK_INSECURE else []
+    return ["openstack", *insecure, *arguments]
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -120,7 +135,8 @@ def parse_nvme_controller_paths(output: str) -> list[NvmeControllerPath]:
                 transport=match.group("transport").casefold(),
                 address=match.group("details").strip(),
                 state=match.group("state").casefold(),
-                ana_state=(match.group("ana_state") or "not-reported").casefold(),
+                ana_state=(match.group("ana_state")
+                           or "not-reported").casefold(),
             )
         )
     return paths
@@ -266,9 +282,13 @@ def fetch_api_json(
     token: str,
     url: str,
     query_name: str,
+    extra_headers: Sequence[str] = (),
 ) -> tuple[object | None, CheckResult | None]:
     """Fetch and decode one authenticated JSON API response."""
 
+    header_arguments: list[str] = []
+    for header in extra_headers:
+        header_arguments.extend(["--header", header])
     curl_result = run_command(
         [
             "curl",
@@ -281,6 +301,8 @@ def fetch_api_json(
             f"X-Auth-Token: {token}",
             "--header",
             "Content-Type: application/json",
+            *(["--insecure"] if OPENSTACK_INSECURE else []),
+            *header_arguments,
             url,
         ]
     )
@@ -348,7 +370,8 @@ def blueprint_rows(payload: object | None) -> list[CheckResult]:
                 )
             ]
 
-        configured_storage_rows = storage_backend_rows(str(name), storage_backends)
+        configured_storage_rows = storage_backend_rows(
+            str(name), storage_backends)
         if not configured_storage_rows:
             rows.append(
                 CheckResult(
@@ -412,7 +435,8 @@ def host_config_rows(
             network_labels = {}
         if not isinstance(network_labels, dict):
             rows.append(
-                result(profile_name, "FAIL", "networkLabels must be a JSON object")
+                result(profile_name, "FAIL",
+                       "networkLabels must be a JSON object")
             )
             continue
 
@@ -561,7 +585,8 @@ def host_list_rows(
         return [result("Hosts", "FAIL", f"invalid hosts JSON: {error}")]
 
     try:
-        cluster_payload = json.loads(cluster_source.read_text(encoding="utf-8"))
+        cluster_payload = json.loads(
+            cluster_source.read_text(encoding="utf-8"))
     except OSError as error:
         return [result("Hosts", "FAIL", f"cannot read {cluster_source}: {error}")]
     except json.JSONDecodeError as error:
@@ -578,7 +603,8 @@ def host_list_rows(
     rows: list[CheckResult] = []
     for host in payload:
         if not isinstance(host, dict):
-            rows.append(result("<invalid host>", "FAIL", "host must be a JSON object"))
+            rows.append(result("<invalid host>", "FAIL",
+                        "host must be a JSON object"))
             continue
 
         info = host.get("info")
@@ -695,7 +721,7 @@ def control_plane_reports(
         command_environment = os.environ.copy()
         command_environment["OS_REGION_NAME"] = region
         region_result = run_command(
-            ["openstack", "region", "show", region],
+            openstack_command("region", "show", region),
             environment=command_environment,
         )
         if region_result.returncode != 0:
@@ -711,7 +737,7 @@ def control_plane_reports(
                 )
             ]
     token_result = run_command(
-        ["openstack", "token", "issue", "-c", "id", "-f", "value"],
+        openstack_command("token", "issue", "-c", "id", "-f", "value"),
         environment=command_environment,
     )
     if token_result.returncode != 0 or not token_result.stdout:
@@ -740,7 +766,8 @@ def control_plane_reports(
         profile_labels: list[tuple[str, str]] = []
         host_config_names: dict[str, str] = {}
     else:
-        host_config_results, profile_labels = host_config_rows(host_config_payload)
+        host_config_results, profile_labels = host_config_rows(
+            host_config_payload)
         host_config_names = host_config_names_by_id(host_config_payload)
 
     reports = [
@@ -784,7 +811,8 @@ def control_plane_reports(
             )
         except OSError as error:
             host_results = [
-                result("Hosts", "FAIL", f"cannot write temporary JSON: {error}")
+                result("Hosts", "FAIL",
+                       f"cannot write temporary JSON: {error}")
             ]
     reports.append(("HOSTS", host_results))
     return reports
@@ -848,7 +876,8 @@ def detect_operating_system() -> OperatingSystem:
 
     os_id = values.get("ID", "")
     version_id = values.get("VERSION_ID", "")
-    pretty_name = values.get("PRETTY_NAME", f"{os_id or 'unknown'} {version_id}")
+    pretty_name = values.get(
+        "PRETTY_NAME", f"{os_id or 'unknown'} {version_id}")
     if os_id == "ubuntu":
         family = "deb"
         required_command = "dpkg-query"
@@ -862,7 +891,8 @@ def detect_operating_system() -> OperatingSystem:
         )
 
     if command_path(required_command) is None:
-        raise RuntimeError(f"{os_id} detected but {required_command} is unavailable")
+        raise RuntimeError(
+            f"{os_id} detected but {required_command} is unavailable")
     return OperatingSystem(os_id, version_id, pretty_name, family)
 
 
@@ -903,7 +933,8 @@ def check_command_provider(
         provider_result = run_command(["dpkg-query", "-S", path])
         provider = provider_result.stdout.split(":", 1)[0]
     else:
-        provider_result = run_command(["rpm", "-qf", "--queryformat", "%{NAME}", path])
+        provider_result = run_command(
+            ["rpm", "-qf", "--queryformat", "%{NAME}", path])
         provider = provider_result.stdout
     detail = f"command: {path}"
     if provider_result.returncode == 0 and provider:
@@ -914,7 +945,8 @@ def check_command_provider(
 def service_load_state(unit: str) -> str:
     """Return the systemd LoadState for a unit."""
 
-    query = run_command(["systemctl", "show", unit, "--property=LoadState", "--value"])
+    query = run_command(
+        ["systemctl", "show", unit, "--property=LoadState", "--value"])
     return query.stdout if query.returncode == 0 else ""
 
 
@@ -1024,7 +1056,8 @@ def check_sudoers() -> list[CheckResult]:
     paths = [Path("/etc/sudoers")]
     sudoers_dir = Path("/etc/sudoers.d")
     if sudoers_dir.is_dir():
-        paths.extend(sorted(path for path in sudoers_dir.iterdir() if path.is_file()))
+        paths.extend(
+            sorted(path for path in sudoers_dir.iterdir() if path.is_file()))
     for path in paths:
         content = read_text(path)
         if content is None:
@@ -1041,7 +1074,8 @@ def check_sudoers() -> list[CheckResult]:
 def check_glance_mount(directory: Path) -> list[CheckResult]:
     """Validate fstab mapping, permissions, and ownership for an image directory."""
 
-    selected_directory = directory if directory.is_absolute() else Path("/") / directory
+    selected_directory = directory if directory.is_absolute() else Path("/") / \
+        directory
     normalized = Path(os.path.normpath(str(selected_directory)))
     fstab = read_text(Path("/etc/fstab"))
     if fstab is None:
@@ -1055,7 +1089,8 @@ def check_glance_mount(directory: Path) -> list[CheckResult]:
         candidate = fields[1].rstrip("/") or "/"
         normalized_text = str(normalized)
         if candidate == normalized_text or (
-            normalized_text != "/" and candidate.startswith(f"{normalized_text}/")
+            normalized_text != "/" and candidate.startswith(
+                f"{normalized_text}/")
         ):
             mount_point = candidate
             break
@@ -1076,8 +1111,10 @@ def check_glance_mount(directory: Path) -> list[CheckResult]:
         return rows
 
     mode = f"{stat_result.st_mode & 0o777:o}"
-    owner = run_command(["stat", "-c", "%U", str(normalized)]).stdout or str(stat_result.st_uid)
-    group = run_command(["stat", "-c", "%G", str(normalized)]).stdout or str(stat_result.st_gid)
+    owner = run_command(["stat", "-c", "%U", str(normalized)]
+                        ).stdout or str(stat_result.st_uid)
+    group = run_command(["stat", "-c", "%G", str(normalized)]
+                        ).stdout or str(stat_result.st_gid)
     rows.append(
         comparison_result(
             "Glance mount permissions",
@@ -1112,7 +1149,8 @@ def check_bond() -> list[CheckResult]:
     rows: list[CheckResult] = []
     for interface in interfaces:
         content = read_text(Path("/proc/net/bonding") / interface) or ""
-        mode_match = re.search(r"^Bonding Mode:\s*(.*)$", content, re.MULTILINE)
+        mode_match = re.search(r"^Bonding Mode:\s*(.*)$",
+                               content, re.MULTILINE)
         mode = mode_match.group(1) if mode_match else "unknown"
         slave_interfaces = re.findall(
             r"^Slave Interface:\s*(\S+)", content, re.MULTILINE
@@ -1214,7 +1252,8 @@ def check_pf9_service_storage(
     except (json.JSONDecodeError, AttributeError):
         filesystems = []
     if not filesystems:
-        rows.append(result(f"{directory} mount details", "WARN", "no mount found"))
+        rows.append(result(f"{directory} mount details",
+                    "WARN", "no mount found"))
         return rows
 
     mount_details = filesystems[0]
@@ -1228,7 +1267,8 @@ def check_pf9_service_storage(
     fstab_entry = fstab_mount_entry(mount_target) if mount_target else None
     if filesystem_type.lower().startswith("nfs"):
         rows.append(
-            result(f"{directory} filesystem backing", "INFO", f"NFS: {details}")
+            result(f"{directory} filesystem backing",
+                   "INFO", f"NFS: {details}")
         )
         rows.append(
             result(
@@ -1305,7 +1345,8 @@ def check_pf9_service_filesystems(
 
 
 def check_ntp() -> list[CheckResult]:
-    query = run_command(["timedatectl", "show", "--property=NTPSynchronized", "--value"])
+    query = run_command(
+        ["timedatectl", "show", "--property=NTPSynchronized", "--value"])
     if query.returncode == 127:
         return [result("NTP synchronization", "FAIL", "timedatectl is unavailable")]
     synchronized = query.stdout == "yes"
@@ -1344,7 +1385,8 @@ def check_packages(operating_system: OperatingSystem) -> list[CheckResult]:
         ]
     ]
     rows.append(
-        check_command_provider("SCSI bus rescan utility", "rescan-scsi-bus.sh", operating_system)
+        check_command_provider("SCSI bus rescan utility",
+                               "rescan-scsi-bus.sh", operating_system)
     )
     return rows
 
@@ -1373,7 +1415,8 @@ def check_iscsi_initiator() -> list[CheckResult]:
     rows.append(result("iscsid", "OK", "running"))
     sessions = run_command(["iscsiadm", "-m", "session"])
     if sessions.returncode == 127:
-        rows.append(result("iSCSI sessions", "FAIL", "iscsiadm is unavailable"))
+        rows.append(result("iSCSI sessions", "FAIL",
+                    "iscsiadm is unavailable"))
     elif sessions.stdout:
         rows.append(result("iSCSI sessions", "OK", sessions.stdout))
     else:
@@ -1767,7 +1810,8 @@ def check_multipath_blacklist() -> list[CheckResult]:
 
     rows: list[CheckResult] = []
     defaults = extract_braced_sections(content, "defaults")
-    default_values = parse_multipath_block_values(defaults[0]) if defaults else {}
+    default_values = parse_multipath_block_values(
+        defaults[0]) if defaults else {}
     actual = default_values.get("checker_timeout")
     rows.append(
         comparison_result(
@@ -1922,7 +1966,8 @@ def check_rsyslog_pf9_rules() -> list[CheckResult]:
         "/var/log/pf9/novncproxy.log",
         "/var/log/pf9/pf9-neutron-ovn-metadata-agent.log",
     ]
-    files = [(path, read_text(path) or "") for path in directory.rglob("*") if path.is_file()]
+    files = [(path, read_text(path) or "")
+             for path in directory.rglob("*") if path.is_file()]
     rows = []
     for log_path in log_paths:
         matches = [str(path) for path, content in files if log_path in content]
@@ -2034,12 +2079,15 @@ def check_pf9_packages(operating_system: OperatingSystem) -> list[CheckResult]:
             ("OVN common files", ["ovn-common"]),
             ("OVN host", ["ovn-host"]),
         ):
-            rows.append(check_package_alternatives(requirement, packages, operating_system))
+            rows.append(check_package_alternatives(
+                requirement, packages, operating_system))
     else:
         rows.extend(
             [
-                check_command_provider("Open vSwitch", "ovs-vsctl", operating_system),
-                check_command_provider("OVN host controller", "ovn-controller", operating_system),
+                check_command_provider(
+                    "Open vSwitch", "ovs-vsctl", operating_system),
+                check_command_provider(
+                    "OVN host controller", "ovn-controller", operating_system),
             ]
         )
     packages = [
@@ -2076,7 +2124,8 @@ def compare_libvirt_inventory() -> str:
     """Compare local domain XML names with virsh inventory."""
 
     qemu_dir = Path("/etc/libvirt/qemu")
-    xml_names = {path.stem for path in qemu_dir.glob("*.xml")} if qemu_dir.is_dir() else set()
+    xml_names = {path.stem for path in qemu_dir.glob(
+        "*.xml")} if qemu_dir.is_dir() else set()
     virsh = run_command(["virsh", "list", "--all", "--name"])
     virsh_names = {name for name in virsh.stdout.splitlines() if name}
     only_xml = sorted(xml_names - virsh_names)
@@ -2183,7 +2232,8 @@ def check_glance_cinder_store_parameters(path: Path) -> CheckResult:
             "Glance not configured with cinder as backend",
         )
 
-    missing = [key for key in required_parameters if key not in configured_parameters]
+    missing = [
+        key for key in required_parameters if key not in configured_parameters]
     parameter_status = []
     for key, value in configured_parameters.items():
         # Reports are persisted to disk, so credentials must never be included.
@@ -2231,9 +2281,11 @@ def check_pf9_services(operating_system: OperatingSystem) -> list[CheckResult]:
         nova_path = Path("/opt/pf9/etc/nova/conf.d/nova_override.conf")
         content = read_text(nova_path)
         if content is None:
-            rows.append(result("nova_override.conf", "INFO", "no nova overrides found on the host"))
+            rows.append(result("nova_override.conf", "INFO",
+                        "no nova overrides found on the host"))
         else:
-            match = re.search(r"^\s*volume_use_multipath\s*=.*$", content, re.MULTILINE)
+            match = re.search(
+                r"^\s*volume_use_multipath\s*=.*$", content, re.MULTILINE)
             rows.append(
                 result(
                     "nova volume_use_multipath",
@@ -2251,7 +2303,8 @@ def check_pf9_services(operating_system: OperatingSystem) -> list[CheckResult]:
                 missing_status="INFO",
             )
         )
-        rows.append(result("Libvirt VM inventory", "INFO", compare_libvirt_inventory()))
+        rows.append(result("Libvirt VM inventory",
+                    "INFO", compare_libvirt_inventory()))
 
     if package_is_installed(
         "pf9-cindervolume-base", operating_system
@@ -2275,7 +2328,8 @@ def check_pf9_services(operating_system: OperatingSystem) -> list[CheckResult]:
         "pf9-glance-role", operating_system
     ) and status_by_name.get("pf9-glance-api.service") == "OK":
         rows.append(
-            check_glance_cinder_store_parameters(Path("/etc/glance/glance-api.conf"))
+            check_glance_cinder_store_parameters(
+                Path("/etc/glance/glance-api.conf"))
         )
         glance_override_path = Path("/etc/glance/glance-api-override.conf")
         glance_override_content = read_text(glance_override_path)
@@ -2307,9 +2361,11 @@ def check_ovs_bridges() -> list[CheckResult]:
         return [result("OVS bridges", "FAIL", "no bridges configured")]
     rows: list[CheckResult] = []
     for bridge in bridges:
-        address = run_command(["ip", "-4", "-o", "addr", "show", "dev", bridge])
+        address = run_command(
+            ["ip", "-4", "-o", "addr", "show", "dev", bridge])
         matches = re.findall(r"\binet\s+(\S+)", address.stdout)
-        ports = run_command(["ovs-vsctl", "list-ports", bridge]).stdout.splitlines()
+        ports = run_command(
+            ["ovs-vsctl", "list-ports", bridge]).stdout.splitlines()
         if bridge == "br-int":
             displayed_ports = ports
         else:
@@ -2339,17 +2395,21 @@ def check_virsh_vm(uuid: str) -> list[CheckResult]:
     domain = run_command(["virsh", "domname", uuid])
     if domain.returncode != 0 or not domain.stdout:
         return [result("Virsh VM", "FAIL", f"no VM found with UUID {uuid}")]
-    block_list = run_command(["virsh", "domblklist", "--details", domain.stdout])
+    block_list = run_command(
+        ["virsh", "domblklist", "--details", domain.stdout])
     rows = [result("Virsh VM", "OK", f"{domain.stdout} ({uuid})")]
     if not block_list.stdout:
-        rows.append(result("VM block devices", "WARN", "no block devices found"))
+        rows.append(result("VM block devices",
+                    "WARN", "no block devices found"))
         return rows
     rows.append(result("VM block devices", "INFO", block_list.stdout))
     dm_devices = sorted(set(re.findall(r"\bdm-\d+\b", block_list.stdout)))
     if not dm_devices:
-        rows.append(result("VM multipath devices", "WARN", "no dm-N devices found"))
+        rows.append(result("VM multipath devices",
+                    "WARN", "no dm-N devices found"))
         return rows
-    multipath = parse_multipath_stanzas(run_command(["multipath", "-ll"]).stdout)
+    multipath = parse_multipath_stanzas(
+        run_command(["multipath", "-ll"]).stdout)
     for device in dm_devices:
         mapping = multipath.get(device)
         rows.append(
@@ -2415,9 +2475,11 @@ def check_multipath_orphans() -> list[CheckResult]:
     rows: list[CheckResult] = []
     for device, (map_name, stanza) in stanzas.items():
         owner = vm_mapping.get(device)
-        faulty = re.findall(r"^.*\b(?:failed|faulty)\b.*$", stanza, re.MULTILINE)
+        faulty = re.findall(r"^.*\b(?:failed|faulty)\b.*$",
+                            stanza, re.MULTILINE)
         if not owner:
-            rows.append(result(f"{map_name} ({device})", "WARN", f"orphaned\n{stanza}"))
+            rows.append(result(f"{map_name} ({device})",
+                        "WARN", f"orphaned\n{stanza}"))
         if faulty:
             rows.append(
                 result(
@@ -2479,7 +2541,8 @@ def check_vm_disk_multipath() -> list[CheckResult]:
             continue
 
         for target, source in disks:
-            resolved_source = run_command(["readlink", "-f", source]).stdout or source
+            resolved_source = run_command(
+                ["readlink", "-f", source]).stdout or source
             device_match = re.search(r"/(dm-\d+)$", resolved_source)
             identity = f"{virtual_machine}: {target}"
             if not device_match:
@@ -2508,7 +2571,8 @@ def check_vm_disk_multipath() -> list[CheckResult]:
                 )
                 continue
             map_name, stanza = mapping
-            path_lines = re.findall(r"^.*\d+:\d+:\d+:\d+.*$", stanza, re.MULTILINE)
+            path_lines = re.findall(
+                r"^.*\d+:\d+:\d+:\d+.*$", stanza, re.MULTILINE)
             active = [
                 line
                 for line in path_lines
@@ -2614,7 +2678,8 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
 
         disk_details = []
         for target, source in disks:
-            resolved_source = run_command(["readlink", "-f", source]).stdout or source
+            resolved_source = run_command(
+                ["readlink", "-f", source]).stdout or source
             device = resolve_nvme_namespace(source)
             disk_details.append((target, source, resolved_source, device))
 
@@ -2626,7 +2691,8 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
             if device is None:
                 dm_match = re.search(r"/(dm-\d+)$", resolved_source)
                 mapping = (
-                    multipath_stanzas.get(dm_match.group(1)) if dm_match else None
+                    multipath_stanzas.get(
+                        dm_match.group(1)) if dm_match else None
                 )
                 if not mapping:
                     rows.append(
@@ -2675,7 +2741,8 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
                 continue
             if nvme_path is None:
                 rows.append(
-                    result(identity, "FAIL", f"device: {device}; nvme unavailable")
+                    result(identity, "FAIL",
+                           f"device: {device}; nvme unavailable")
                 )
                 continue
 
@@ -2691,7 +2758,8 @@ def check_vm_nvme_attachments() -> list[CheckResult]:
                 continue
 
             subsystem_hostnqns = set(
-                re.findall(r"^\s*hostnqn\s*=\s*(\S+)", subsystem.stdout, re.MULTILINE)
+                re.findall(r"^\s*hostnqn\s*=\s*(\S+)",
+                           subsystem.stdout, re.MULTILINE)
             )
             hostnqn_matches = hostnqn in subsystem_hostnqns
             controller_paths = parse_nvme_controller_paths(subsystem.stdout)
@@ -2817,9 +2885,12 @@ def check_cpu_isolation() -> list[CheckResult]:
     isolated_text = (
         read_text(Path("/sys/devices/system/cpu/isolated")) or ""
     ).strip()
-    nohz_text = (read_text(Path("/sys/devices/system/cpu/nohz_full")) or "").strip()
-    online_text = (read_text(Path("/sys/devices/system/cpu/online")) or "").strip()
-    smt_text = (read_text(Path("/sys/devices/system/cpu/smt/active")) or "n/a").strip()
+    nohz_text = (
+        read_text(Path("/sys/devices/system/cpu/nohz_full")) or "").strip()
+    online_text = (
+        read_text(Path("/sys/devices/system/cpu/online")) or "").strip()
+    smt_text = (
+        read_text(Path("/sys/devices/system/cpu/smt/active")) or "n/a").strip()
     rows = [
         result("Isolated CPUs", "INFO", isolated_text or "not configured"),
         result("nohz_full CPUs", "INFO", nohz_text or "not configured"),
@@ -2887,7 +2958,8 @@ def check_hugepage_allocation() -> list[CheckResult]:
             )
         )
     else:
-        rows.append(result("NUMA hugepage allocation", "WARN", "virsh unavailable"))
+        rows.append(result("NUMA hugepage allocation",
+                    "WARN", "virsh unavailable"))
     return rows
 
 
@@ -2898,7 +2970,8 @@ def check_irq_placement() -> list[CheckResult]:
         read_text(Path("/sys/devices/system/cpu/isolated")) or ""
     ).strip()
     isolated_cpus = expand_cpu_list(isolated_text)
-    irqbalance = run_command(["systemctl", "is-active", "--quiet", "irqbalance"])
+    irqbalance = run_command(
+        ["systemctl", "is-active", "--quiet", "irqbalance"])
     rows = [
         result(
             "irqbalance",
@@ -2929,7 +3002,8 @@ def check_irq_placement() -> list[CheckResult]:
     for affinity_path in sorted(affinity_paths):
         affinity_text = (read_text(affinity_path) or "").strip()
         if isolated_cpus & expand_cpu_list(affinity_text):
-            irq_hits.append(f"IRQ {affinity_path.parent.name}: {affinity_text}")
+            irq_hits.append(
+                f"IRQ {affinity_path.parent.name}: {affinity_text}")
     rows.append(
         result(
             "IRQ affinity on isolated CPUs",
@@ -3040,8 +3114,10 @@ def check_unused_nic_pci_devices(
         if interfaces & used:
             continue
         pci = run_command(["lspci", "-nnks", device.name])
-        numa_node = (read_text(device / "numa_node") or "").strip() or "unknown"
-        interface_names = ", ".join(sorted(interfaces)) or "not visible to host"
+        numa_node = (read_text(device / "numa_node")
+                     or "").strip() or "unknown"
+        interface_names = ", ".join(
+            sorted(interfaces)) or "not visible to host"
         details.append(
             f"{pci.stdout or f'unable to query {device.name} with lspci'}\n"
             f"\tInterface name: {interface_names}\n"
@@ -3078,7 +3154,8 @@ def check_gpu_pci_devices(
         if (device / "physfn").exists():
             continue
         pci = run_command(["lspci", "-nnks", device.name])
-        numa_node = (read_text(device / "numa_node") or "").strip() or "unknown"
+        numa_node = (read_text(device / "numa_node")
+                     or "").strip() or "unknown"
         details.append(
             f"{pci.stdout or f'unable to query {device.name} with lspci'}\n"
             f"\tNUMA node: {numa_node}"
@@ -3093,7 +3170,8 @@ def check_nic_passthrough() -> list[CheckResult]:
     """Check IOMMU groups, persistent VFIO overrides, and vfio_pci."""
 
     iommu_directory = Path("/sys/kernel/iommu_groups")
-    groups = list(iommu_directory.iterdir()) if iommu_directory.is_dir() else []
+    groups = list(iommu_directory.iterdir()
+                  ) if iommu_directory.is_dir() else []
     rows = [
         result(
             "IOMMU groups",
@@ -3123,11 +3201,14 @@ def check_nic_passthrough() -> list[CheckResult]:
                 details.append(
                     pci.stdout or f"unable to query {pci_address} with lspci"
                 )
-            rows.append(result("vfio-pci devices", "INFO", "\n\n".join(details)))
+            rows.append(result("vfio-pci devices",
+                        "INFO", "\n\n".join(details)))
         else:
-            rows.append(result("vfio-pci devices", "WARN", "no driver overrides"))
+            rows.append(result("vfio-pci devices",
+                        "WARN", "no driver overrides"))
     else:
-        rows.append(result("driverctl overrides", "WARN", "driverctl unavailable"))
+        rows.append(result("driverctl overrides",
+                    "WARN", "driverctl unavailable"))
 
     modules = run_command(["lsmod"])
     vfio_loaded = bool(re.search(r"^vfio_pci\s", modules.stdout, re.MULTILINE))
@@ -3145,7 +3226,8 @@ def check_nova_cpu_passthrough_config() -> list[CheckResult]:
     """Report Nova CPU pinning, memory reservation, PCI, and hugepage settings."""
 
     nova_path = Path(
-        os.environ.get("NOVA_CONF", "/opt/pf9/etc/nova/conf.d/nova_override.conf")
+        os.environ.get(
+            "NOVA_CONF", "/opt/pf9/etc/nova/conf.d/nova_override.conf")
     )
     content = read_text(nova_path)
     if content is None:
@@ -3155,7 +3237,8 @@ def check_nova_cpu_passthrough_config() -> list[CheckResult]:
     rows = []
     for key in ("cpu_dedicated_set", "cpu_shared_set", "reserved_host_memory_mb"):
         value = configured.get(key)
-        rows.append(result(key, "INFO" if value else "WARN", value or "not configured"))
+        rows.append(result(key, "INFO" if value else "WARN",
+                    value or "not configured"))
     related = [
         line.strip()
         for line in content.splitlines()
@@ -3208,7 +3291,8 @@ def conditional_resource_isolation_reports(
                         "no cpu/mem resource isolation configuration "
                         "applied/found",
                     ),
-                    result("Kernel command line", "INFO", cmdline or "unreadable"),
+                    result("Kernel command line", "INFO",
+                           cmdline or "unreadable"),
                 ],
             )
         )
@@ -3238,7 +3322,8 @@ def conditional_resource_isolation_reports(
         re.search(r"^vfio_pci\s", modules.stdout, re.MULTILINE)
     ) or Path("/sys/module/vfio_pci").is_dir()
     if vfio_pci_loaded or force_pci_checks:
-        reports.append(("NIC PASSTHROUGH CONFIGURATION", check_nic_passthrough()))
+        reports.append(
+            ("NIC PASSTHROUGH CONFIGURATION", check_nic_passthrough()))
     else:
         reports.append(
             (
@@ -3295,6 +3380,707 @@ def resource_isolation_reports(
     return reports
 
 
+# ---------------------------------------------------------------------------
+# CPU model consistency for live migration
+#
+# Local check (check-cpu-model): physical CPU, libvirt host CPU, the guest CPU
+# that host-model would expose, and Nova's [libvirt] cpu_mode/cpu_models
+# validated against what this host can actually run.
+#
+# Fleet check (check-cpu-model --fleet): pulls cpu_info for every hypervisor
+# from the Nova API and compares vendor/model/arch and feature flags per PCD
+# cluster, because live migration only happens between hosts of one cluster.
+# ---------------------------------------------------------------------------
+
+NOVA_CONF_DIRECTORY = Path("/opt/pf9/etc/nova/conf.d")
+# os-hypervisors dropped cpu_info in compute microversion 2.88.
+NOVA_CPU_INFO_MICROVERSION = "2.87"
+NOVA_HYPERVISOR_PAGE_LIMIT = 50
+CPU_FEATURE_DISPLAY_LIMIT = 40
+NOVA_CPU_SETTINGS = (
+    "virt_type",
+    "cpu_mode",
+    "cpu_models",
+    "cpu_model",
+    "cpu_model_extra_flags",
+)
+
+
+@dataclass(frozen=True)
+class CpuProfile:
+    """CPU identity of one hypervisor as libvirt/Nova report it."""
+
+    host: str
+    vendor: str
+    model: str
+    arch: str
+    features: frozenset[str]
+    topology: str = ""
+    state: str = ""
+
+    @property
+    def signature(self) -> tuple[str, str, str]:
+        return (self.vendor, self.model, self.arch)
+
+    @property
+    def label(self) -> str:
+        return f"{self.vendor or '?'} {self.model or '?'} ({self.arch or '?'})"
+
+
+def short_hostname(name: str) -> str:
+    """Return a case-insensitive short hostname for cross-API matching."""
+
+    return name.strip().split(".", 1)[0].casefold()
+
+
+def format_feature_list(features: Iterable[str]) -> str:
+    """Return a bounded, sorted, comma-separated feature list."""
+
+    ordered = sorted(features)
+    if not ordered:
+        return "none"
+    shown = ", ".join(ordered[:CPU_FEATURE_DISPLAY_LIMIT])
+    hidden = len(ordered) - CPU_FEATURE_DISPLAY_LIMIT
+    return f"{shown} (+{hidden} more)" if hidden > 0 else shown
+
+
+def parse_proc_cpuinfo(content: str) -> dict[str, str]:
+    """Return first-processor fields plus socket and logical CPU counts."""
+
+    values: dict[str, str] = {}
+    sockets: set[str] = set()
+    logical_cpus = 0
+    for line in content.splitlines():
+        if ":" not in line:
+            continue
+        key, value = (part.strip() for part in line.split(":", 1))
+        if key == "processor":
+            logical_cpus += 1
+        elif key == "physical id":
+            sockets.add(value)
+        values.setdefault(key, value)
+    values["sockets"] = str(len(sockets)) if sockets else "unknown"
+    values["logical_cpus"] = str(logical_cpus)
+    return values
+
+
+def parse_libvirt_host_cpu(xml_text: str) -> CpuProfile | None:
+    """Parse the <host><cpu> element from ``virsh capabilities``."""
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    cpu = root.find("./host/cpu")
+    if cpu is None:
+        return None
+    topology = cpu.find("topology")
+    topology_text = (
+        ", ".join(f"{key}={value}" for key,
+                  value in sorted(topology.attrib.items()))
+        if topology is not None
+        else ""
+    )
+    return CpuProfile(
+        host="localhost",
+        vendor=(cpu.findtext("vendor") or "").strip(),
+        model=(cpu.findtext("model") or "").strip(),
+        arch=(cpu.findtext("arch") or "").strip(),
+        features=frozenset(
+            name for feature in cpu.findall("feature") if (name := feature.get("name"))
+        ),
+        topology=topology_text,
+    )
+
+
+def parse_domcapabilities_cpu(xml_text: str) -> tuple[str | None, dict[str, str]]:
+    """Return the host-model guest CPU and custom-model usability map."""
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None, {}
+    host_model: str | None = None
+    custom_models: dict[str, str] = {}
+    for mode in root.findall("./cpu/mode"):
+        if mode.get("supported") != "yes":
+            continue
+        if mode.get("name") == "host-model":
+            host_model = (mode.findtext("model") or "").strip() or None
+        elif mode.get("name") == "custom":
+            for model in mode.findall("model"):
+                if model.text and model.text.strip():
+                    custom_models[model.text.strip()] = model.get(
+                        "usable", "unknown")
+    return host_model, custom_models
+
+
+def nova_libvirt_cpu_settings(
+    directory: Path = NOVA_CONF_DIRECTORY,
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Read [libvirt] CPU options from Nova conf.d; nova_override.conf wins."""
+
+    if not directory.is_dir():
+        return {}, [f"{directory} not found"]
+    config_files = sorted(
+        directory.glob("*.conf"),
+        key=lambda path: (path.name == "nova_override.conf", path.name),
+    )
+    settings: dict[str, tuple[str, str]] = {}
+    problems: list[str] = []
+    for config_path in config_files:
+        content = read_text(config_path)
+        if content is None:
+            problems.append(f"{config_path} is unreadable")
+            continue
+        parser = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            parser.read_string(content, source=str(config_path))
+        except configparser.Error as error:
+            problems.append(f"{config_path}: {error}")
+            continue
+        if not parser.has_section("libvirt"):
+            continue
+        for option in NOVA_CPU_SETTINGS:
+            if parser.has_option("libvirt", option):
+                value = parser.get("libvirt", option).split("#", 1)[0].strip()
+                settings[option] = (value, str(config_path))
+    return settings, problems
+
+
+def split_config_list(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def nova_cpu_mode_rows(
+    settings: dict[str, tuple[str, str]],
+    custom_models: dict[str, str] | None,
+    available_flags: frozenset[str],
+) -> list[CheckResult]:
+    """Evaluate Nova's guest CPU configuration against this host."""
+
+    rows: list[CheckResult] = []
+    virt_type = settings.get("virt_type", ("kvm", "nova default"))[
+        0].casefold()
+    mode_value, mode_source = settings.get("cpu_mode", ("", ""))
+    cpu_mode = mode_value.casefold()
+    if not cpu_mode:
+        cpu_mode = "host-model" if virt_type in {"kvm", "qemu"} else "none"
+        mode_source = "nova default (cpu_mode unset)"
+
+    mode_guidance = {
+        "host-passthrough": (
+            "WARN",
+            "Guests see the exact physical CPU. Live migration needs the same "
+            "CPU model, microcode and kernel CPU flags on every host in the "
+            "cluster; run with --fleet to confirm.",
+        ),
+        "maximum": (
+            "WARN",
+            "Exposes every feature the host can offer; migration has the same "
+            "limits as host-passthrough. Run with --fleet to confirm.",
+        ),
+        "host-model": (
+            "INFO",
+            "Guests get the closest named model to the host CPU. Migration "
+            "works to hosts that are the same or newer; a mixed cluster can "
+            "block migration to older hosts. Run with --fleet to confirm.",
+        ),
+        "custom": (
+            "OK",
+            "Guests get a fixed named CPU model; every host must support it.",
+        ),
+        "none": (
+            "WARN",
+            "No CPU model is set for guests; the hypervisor default is used.",
+        ),
+    }
+    status, guidance = mode_guidance.get(
+        cpu_mode, ("WARN", f"unrecognised cpu_mode {mode_value!r}")
+    )
+    rows.append(
+        result(
+            "Nova libvirt cpu_mode",
+            status,
+            f"{cpu_mode} (source: {mode_source}; virt_type={virt_type})\n{guidance}",
+        )
+    )
+
+    if cpu_mode == "custom":
+        models_value, models_source = settings.get(
+            "cpu_models", settings.get("cpu_model", ("", ""))
+        )
+        models = split_config_list(models_value)
+        if not models:
+            rows.append(
+                result(
+                    "Nova libvirt cpu_models",
+                    "FAIL",
+                    "cpu_mode=custom but cpu_models is empty; Nova will refuse "
+                    "to start",
+                )
+            )
+        for model in models:
+            usable = (custom_models or {}).get(model)
+            if custom_models is None:
+                status, detail = "WARN", "cannot verify: virsh domcapabilities unavailable"
+            elif usable == "yes":
+                status, detail = "OK", "usable on this host"
+            elif usable == "no":
+                status, detail = (
+                    "FAIL",
+                    "NOT usable on this host; instances using it cannot run or "
+                    "migrate here",
+                )
+            elif usable is None:
+                status, detail = "FAIL", "unknown to libvirt on this host"
+            else:
+                status, detail = "WARN", f"libvirt reports usable={usable}"
+            rows.append(
+                result(
+                    f"cpu_models: {model}",
+                    status,
+                    f"{detail} (source: {models_source})",
+                )
+            )
+
+    flags_value, flags_source = settings.get("cpu_model_extra_flags", ("", ""))
+    requested_flags = [
+        flag.lstrip("+").casefold()
+        for flag in split_config_list(flags_value)
+        if not flag.startswith("-")
+    ]
+    if requested_flags:
+        missing = [
+            flag for flag in requested_flags if flag not in available_flags]
+        rows.append(
+            result(
+                "Nova libvirt cpu_model_extra_flags",
+                "WARN" if missing else "OK",
+                f"{flags_value} (source: {flags_source})\n"
+                + (
+                    f"not offered by this host CPU: {', '.join(missing)}"
+                    if missing
+                    else "all requested flags are offered by this host CPU"
+                ),
+            )
+        )
+    return rows
+
+
+def check_cpu_model() -> list[CheckResult]:
+    """Report this host's CPU identity and Nova guest CPU configuration."""
+
+    rows: list[CheckResult] = []
+    cpuinfo = parse_proc_cpuinfo(read_text(Path("/proc/cpuinfo")) or "")
+    if not cpuinfo.get("model name"):
+        rows.append(result("Physical CPU", "FAIL",
+                    "/proc/cpuinfo is unreadable"))
+    else:
+        rows.append(
+            result(
+                "Physical CPU",
+                "INFO",
+                f"model: {cpuinfo.get('model name')}\n"
+                f"vendor: {cpuinfo.get('vendor_id', 'unknown')}; "
+                f"family/model/stepping: {cpuinfo.get('cpu family', '?')}/"
+                f"{cpuinfo.get('model', '?')}/{cpuinfo.get('stepping', '?')}\n"
+                f"microcode: {cpuinfo.get('microcode', 'unknown')}; "
+                f"sockets: {cpuinfo['sockets']}; "
+                f"logical CPUs: {cpuinfo['logical_cpus']}",
+            )
+        )
+    available_flags = frozenset(
+        flag.casefold() for flag in cpuinfo.get("flags", "").split()
+    )
+
+    custom_models: dict[str, str] | None = None
+    if command_path("virsh") is None:
+        rows.append(
+            result("libvirt host CPU", "WARN",
+                   "virsh is unavailable on this host")
+        )
+    else:
+        capabilities = run_command(["virsh", "capabilities"], timeout=10)
+        host_cpu = (
+            parse_libvirt_host_cpu(capabilities.stdout)
+            if capabilities.returncode == 0
+            else None
+        )
+        if host_cpu is None:
+            rows.append(
+                result(
+                    "libvirt host CPU",
+                    "WARN",
+                    capabilities.stderr or "unable to read virsh capabilities",
+                )
+            )
+        else:
+            available_flags |= {feature.casefold()
+                                for feature in host_cpu.features}
+            rows.append(
+                result(
+                    "libvirt host CPU",
+                    "OK",
+                    f"{host_cpu.label}; topology: {host_cpu.topology or 'n/a'}\n"
+                    f"features ({len(host_cpu.features)}): "
+                    f"{format_feature_list(host_cpu.features)}",
+                )
+            )
+
+        domain_capabilities = run_command(
+            ["virsh", "domcapabilities"], timeout=10)
+        if domain_capabilities.returncode == 0:
+            host_model, custom_models = parse_domcapabilities_cpu(
+                domain_capabilities.stdout
+            )
+            usable = sorted(
+                model for model, state in custom_models.items() if state == "yes"
+            )
+            rows.append(
+                result(
+                    "libvirt host-model guest CPU",
+                    "INFO" if host_model else "WARN",
+                    f"{host_model or 'host-model not supported'}\n"
+                    f"usable named models ({len(usable)}): "
+                    f"{format_feature_list(usable)}",
+                )
+            )
+        else:
+            rows.append(
+                result(
+                    "libvirt host-model guest CPU",
+                    "WARN",
+                    domain_capabilities.stderr or "virsh domcapabilities failed",
+                )
+            )
+
+    settings, problems = nova_libvirt_cpu_settings()
+    if problems and not settings:
+        rows.append(
+            result(
+                "Nova libvirt CPU settings",
+                "INFO",
+                "\n".join(problems)
+                + "\nNova config not found; is pf9-ostackhost installed?",
+            )
+        )
+    else:
+        if problems:
+            rows.append(result("Nova config parse",
+                        "WARN", "\n".join(problems)))
+        rows.extend(nova_cpu_mode_rows(
+            settings, custom_models, available_flags))
+    return rows
+
+
+def openstack_token(region: str | None) -> tuple[str | None, CheckResult | None]:
+    """Issue a Keystone token, optionally scoped to a validated region."""
+
+    command_environment = None
+    if region is not None:
+        command_environment = os.environ.copy()
+        command_environment["OS_REGION_NAME"] = region
+        region_result = run_command(
+            openstack_command("region", "show", region), environment=command_environment
+        )
+        if region_result.returncode != 0:
+            return None, result(
+                f"OpenStack region {region}",
+                "FAIL",
+                region_result.stderr or region_result.stdout or "region lookup failed",
+            )
+    token_result = run_command(
+        openstack_command("token", "issue", "-c", "id", "-f", "value"),
+        environment=command_environment,
+    )
+    if token_result.returncode != 0 or not token_result.stdout:
+        return None, result(
+            "OpenStack token",
+            "FAIL",
+            token_result.stderr or token_result.stdout or "empty token returned",
+        )
+    return token_result.stdout, None
+
+
+def fetch_nova_hypervisors(
+    token: str, nova_url: str
+) -> tuple[list[object] | None, CheckResult | None]:
+    """Fetch all hypervisors with cpu_info, following pagination links."""
+
+    headers = (
+        f"X-OpenStack-Nova-API-Version: {NOVA_CPU_INFO_MICROVERSION}",
+        f"OpenStack-API-Version: compute {NOVA_CPU_INFO_MICROVERSION}",
+    )
+    base_url = f"{nova_url}/os-hypervisors/detail"
+    url = base_url
+    hypervisors: list[object] = []
+    for _ in range(NOVA_HYPERVISOR_PAGE_LIMIT):
+        payload, error = fetch_api_json(
+            token, url, "Nova hypervisors", extra_headers=headers
+        )
+        if error is not None:
+            return None, error
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("hypervisors"), list
+        ):
+            return None, result(
+                "Nova hypervisors",
+                "FAIL",
+                "response must be a JSON object with a hypervisors array "
+                "(admin role is required for os-hypervisors)",
+            )
+        hypervisors.extend(payload["hypervisors"])
+        next_link = next(
+            (
+                link.get("href")
+                for link in payload.get("hypervisors_links") or []
+                if isinstance(link, dict) and link.get("rel") == "next"
+            ),
+            None,
+        )
+        query = urlsplit(str(next_link)).query if next_link else ""
+        if not query:
+            break
+        # Rebuild on our own origin; Nova may advertise an internal endpoint.
+        url = f"{base_url}?{query}"
+    return hypervisors, None
+
+
+def parse_nova_cpu_info(raw_cpu_info: object) -> dict[str, object] | None:
+    """Decode cpu_info, which Nova returns as a JSON string or an object."""
+
+    if isinstance(raw_cpu_info, str):
+        try:
+            raw_cpu_info = json.loads(raw_cpu_info)
+        except json.JSONDecodeError:
+            return None
+    return raw_cpu_info if isinstance(raw_cpu_info, dict) and raw_cpu_info else None
+
+
+def hypervisor_cpu_profiles(
+    hypervisors: Sequence[object],
+) -> tuple[list[CpuProfile], list[CheckResult]]:
+    """Convert Nova hypervisor records into CPU profiles."""
+
+    profiles: list[CpuProfile] = []
+    problems: list[CheckResult] = []
+    for hypervisor in hypervisors:
+        if not isinstance(hypervisor, dict):
+            problems.append(
+                result("<invalid hypervisor>", "FAIL",
+                       "hypervisor must be a JSON object")
+            )
+            continue
+        host = str(hypervisor.get("hypervisor_hostname") or "<unknown>")
+        state = f"{hypervisor.get('state', '?')}/{hypervisor.get('status', '?')}"
+        cpu_info = parse_nova_cpu_info(hypervisor.get("cpu_info"))
+        if cpu_info is None:
+            problems.append(
+                result(
+                    host,
+                    "WARN",
+                    f"cpu_info not reported (state: {state}); requires compute "
+                    f"microversion <= {NOVA_CPU_INFO_MICROVERSION} and a libvirt "
+                    "hypervisor",
+                )
+            )
+            continue
+        topology = cpu_info.get("topology")
+        topology_text = (
+            ", ".join(f"{key}={value}" for key,
+                      value in sorted(topology.items()))
+            if isinstance(topology, dict)
+            else ""
+        )
+        features = cpu_info.get("features")
+        profiles.append(
+            CpuProfile(
+                host=host,
+                vendor=str(cpu_info.get("vendor") or ""),
+                model=str(cpu_info.get("model") or ""),
+                arch=str(cpu_info.get("arch") or ""),
+                features=frozenset(
+                    str(feature) for feature in features
+                )
+                if isinstance(features, list)
+                else frozenset(),
+                topology=topology_text,
+                state=state,
+            )
+        )
+    return profiles, problems
+
+
+def host_cluster_names(token: str, origin: str) -> tuple[dict[str, str], CheckResult | None]:
+    """Map short hostnames to PCD cluster names using ResMgr."""
+
+    cluster_payload, cluster_error = fetch_api_json(
+        token, f"{origin}/resmgr/v2/clusters", "Control plane clusters"
+    )
+    host_payload, host_error = fetch_api_json(
+        token, f"{origin}/resmgr/v2/hosts", "Control plane hosts"
+    )
+    error = cluster_error or host_error
+    if error is not None or not isinstance(host_payload, list):
+        return {}, result(
+            "Cluster grouping",
+            "INFO",
+            "cluster membership unavailable; all hypervisors compared as one "
+            f"group ({error.output if error else 'no hosts returned'})",
+        )
+    cluster_by_id = cluster_names_by_host_id(cluster_payload)
+    names: dict[str, str] = {}
+    for host in host_payload:
+        if not isinstance(host, dict) or not isinstance(host.get("info"), dict):
+            continue
+        hostname = str(host["info"].get("hostname") or "")
+        cluster = cluster_by_id.get(str(host.get("id") or "").strip())
+        if hostname and cluster:
+            names[short_hostname(hostname)] = cluster
+    return names, None
+
+
+def cpu_fleet_rows(
+    profiles: Sequence[CpuProfile],
+    cluster_by_host: dict[str, str],
+) -> tuple[list[CheckResult], list[CheckResult]]:
+    """Compare CPU profiles within each cluster; return summary and host rows."""
+
+    groups: dict[str, list[CpuProfile]] = {}
+    for profile in profiles:
+        cluster = cluster_by_host.get(
+            short_hostname(profile.host), "<no cluster>")
+        groups.setdefault(cluster, []).append(profile)
+
+    summary_rows: list[CheckResult] = []
+    host_rows: list[CheckResult] = []
+    for cluster, members in sorted(groups.items(), key=lambda item: item[0].casefold()):
+        # The most common exact CPU (model + features) is the cluster reference.
+        reference_counts = Counter(
+            (member.signature, member.features) for member in members)
+        (reference_signature, reference_features), _ = max(
+            reference_counts.items(),
+            key=lambda item: (item[1], item[0][0], sorted(item[0][1])),
+        )
+        all_features = frozenset().union(*(member.features for member in members))
+        common_features = frozenset.intersection(
+            *(member.features for member in members))
+
+        hosts_by_model: dict[str, list[str]] = {}
+        feature_mismatches: list[str] = []
+        for member in sorted(members, key=lambda item: item.host.casefold()):
+            hosts_by_model.setdefault(member.label, []).append(member.host)
+            missing = all_features - member.features
+            if member.signature != reference_signature:
+                status = "FAIL"
+                verdict = "CPU model differs from the cluster majority"
+            elif member.features != reference_features:
+                status = "WARN"
+                verdict = (
+                    "same CPU model but different feature flags "
+                    "(check BIOS settings, microcode and kernel)"
+                )
+                feature_mismatches.append(member.host)
+            else:
+                status = "OK"
+                verdict = "matches the cluster reference CPU"
+            host_rows.append(
+                result(
+                    member.host,
+                    status,
+                    f"cluster: {cluster}; state: {member.state}\n"
+                    f"CPU: {member.label}; topology: {member.topology or 'n/a'}\n"
+                    f"{verdict}\n"
+                    f"features: {len(member.features)}; missing vs other hosts "
+                    f"in cluster: {format_feature_list(missing)}",
+                )
+            )
+
+        member_count = len(members)
+        if len(hosts_by_model) == 1 and not feature_mismatches:
+            summary_rows.append(
+                result(
+                    cluster,
+                    "OK",
+                    f"{member_count} host(s) share an identical CPU: "
+                    f"{next(iter(hosts_by_model))} with {len(common_features)} "
+                    "features",
+                )
+            )
+            continue
+
+        model_lines = "\n".join(
+            f"  {label}: {', '.join(hosts)}"
+            for label, hosts in sorted(hosts_by_model.items())
+        )
+        if len(hosts_by_model) == 1:
+            summary_rows.append(
+                result(
+                    cluster,
+                    "WARN",
+                    f"{member_count} hosts share CPU model {next(iter(hosts_by_model))} "
+                    "but feature flags differ on: "
+                    f"{', '.join(feature_mismatches)}\n"
+                    f"common features: {len(common_features)} of {len(all_features)}\n"
+                    "Instances started on a host with extra flags may fail to "
+                    "migrate to hosts without them.",
+                )
+            )
+            continue
+        summary_rows.append(
+            result(
+                cluster,
+                "FAIL",
+                f"{len(hosts_by_model)} distinct CPU models across "
+                f"{member_count} hosts:\n{model_lines}\n"
+                f"common features: {len(common_features)} of {len(all_features)}\n"
+                "Fix: in the libvirt section of nova_override.conf set cpu_mode = "
+                "custom and cpu_models = "
+                "<oldest common model> identically on every host in "
+                "the cluster (find it with 'virsh hypervisor-cpu-baseline' on "
+                "domcapabilities from each host), or keep each CPU generation "
+                "in its own cluster.",
+            )
+        )
+    return summary_rows, host_rows
+
+
+def cpu_fleet_reports(region: str | None = None) -> list[tuple[str, list[CheckResult]]]:
+    """Compare hypervisor CPU models fleet-wide through the Nova API."""
+
+    environment = {
+        variable_name: required_environment_value(variable_name)
+        for variable_name in REQUIRED_OPENSTACK_ENVIRONMENT
+    }
+    token, token_error = openstack_token(region)
+    if token is None:
+        return [("CPU MODEL CONSISTENCY", [token_error] if token_error else [])]
+
+    origin = api_origin(environment["OS_AUTH_URL"])
+    nova_url = os.environ.get("NOVA_API_URL", "").strip().rstrip("/") or (
+        f"{origin}/nova/v2.1"
+    )
+    hypervisors, error = fetch_nova_hypervisors(token, nova_url)
+    if hypervisors is None:
+        return [("CPU MODEL CONSISTENCY", [error] if error else [])]
+
+    cluster_by_host, cluster_note = host_cluster_names(token, origin)
+    profiles, problems = hypervisor_cpu_profiles(hypervisors)
+    summary_rows, host_rows = cpu_fleet_rows(profiles, cluster_by_host)
+    if cluster_note is not None:
+        summary_rows.append(cluster_note)
+    if not profiles:
+        summary_rows.append(
+            result("Hypervisors", "WARN",
+                   "no hypervisor reported usable cpu_info")
+        )
+    return [
+        ("CPU MODEL CONSISTENCY", summary_rows),
+        ("HYPERVISOR CPU MODELS", host_rows + problems),
+    ]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line interface."""
 
@@ -3308,8 +4094,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CHECK",
         help=(
             "optional standalone check: check-sudoers, check-mpath-orphan, "
-            "list-nvme-vm, list-vm-mpath, check-glance-mount, or "
-            "check-control-plane"
+            "list-nvme-vm, list-vm-mpath, check-glance-mount, "
+            "check-control-plane, or check-cpu-model"
         ),
     )
     parser.add_argument("--virsh", action="store_true", help=argparse.SUPPRESS)
@@ -3320,9 +4106,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--region",
-        help="OpenStack region for check-control-plane; defaults to OS_REGION_NAME",
+        help=(
+            "OpenStack region for check-control-plane or check-cpu-model --fleet; "
+            "defaults to OS_REGION_NAME"
+        ),
     )
-    parser.add_argument("--uuid", help="check one virsh VM and its multipath disks")
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help=(
+            "skip TLS certificate verification for check-control-plane and "
+            "check-cpu-model --fleet (self-signed certificates, e.g. PCD CE)"
+        ),
+    )
+    parser.add_argument(
+        "--fleet",
+        action="store_true",
+        help=(
+            "with check-cpu-model, also compare CPU models of every hypervisor "
+            "per cluster through the Nova API (needs the OpenStack RC file and "
+            "an admin user)"
+        ),
+    )
+    parser.add_argument(
+        "--uuid", help="check one virsh VM and its multipath disks")
     parser.add_argument(
         "--all-optional",
         action="store_true",
@@ -3384,7 +4191,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="write a timestamped plain-text copy of the report",
     )
-    output_group.add_argument("--output", type=Path, help="write a plain-text report")
+    output_group.add_argument("--output", type=Path,
+                              help="write a plain-text report")
     parser.add_argument(
         "--pdf",
         action="store_true",
@@ -3479,6 +4287,10 @@ def report_name_column(title: str) -> str:
         return "Blueprint"
     if title == "HOSTS":
         return "Hostname"
+    if title == "CPU MODEL CONSISTENCY":
+        return "Cluster"
+    if title == "HYPERVISOR CPU MODELS":
+        return "Hypervisor"
     return "Check"
 
 
@@ -3495,19 +4307,23 @@ def render_section(console: Console, title: str, rows: Iterable[CheckResult]) ->
         report_name_column(title), style="bold cyan", no_wrap=True, ratio=1
     )
     if title == "STORAGE BACKEND CONFIGURATION":
-        table.add_column("Backend Name", style="bold", overflow="fold", ratio=1)
+        table.add_column("Backend Name", style="bold",
+                         overflow="fold", ratio=1)
         table.add_column("Sections", overflow="fold", ratio=2)
     elif title == "HOSTS":
         table.add_column("Hostconfig Profile", overflow="fold", ratio=2)
         table.add_column("Cluster Name", overflow="fold", ratio=2)
     else:
         status_width = 20 if title == "VM DISK MULTIPATH" else 8
-        table.add_column("Status", justify="center", no_wrap=True, width=status_width)
+        table.add_column("Status", justify="center",
+                         no_wrap=True, width=status_width)
         table.add_column("Output", overflow="fold", ratio=3)
     for row in rows:
-        output = comparison_table(row) if row.expected is not None else row.output or "-"
+        output = comparison_table(
+            row) if row.expected is not None else row.output or "-"
         if title == "STORAGE BACKEND CONFIGURATION":
-            sections = "\n".join(row.backend_sections or ()) or row.output or "-"
+            sections = "\n".join(row.backend_sections or ()
+                                 ) or row.output or "-"
             table.add_row(
                 row.name,
                 row.backend_name or "-",
@@ -3719,14 +4535,17 @@ def write_pdf_report(
         canvas.restoreState()
 
     available_width = page_size[0] - document.leftMargin - document.rightMargin
-    column_widths = [available_width * 0.22, available_width * 0.10, available_width * 0.68]
+    column_widths = [available_width * 0.22,
+                     available_width * 0.10, available_width * 0.68]
     metadata_table = PdfTable(
         [
-            [Paragraph("Host Name", header_style), Paragraph("Report Time", header_style)],
+            [Paragraph("Host Name", header_style),
+             Paragraph("Report Time", header_style)],
             [
                 Paragraph(pdf_paragraph_text(host_name), check_style),
                 Paragraph(
-                    pdf_paragraph_text(generated_at.strftime("%Y-%m-%d %H:%M:%S %Z")),
+                    pdf_paragraph_text(
+                        generated_at.strftime("%Y-%m-%d %H:%M:%S %Z")),
                     body_style,
                 ),
             ],
@@ -3788,9 +4607,11 @@ def write_pdf_report(
                 PdfTable(
                     [
                         [
-                            Paragraph("company/organisation name", check_style),
+                            Paragraph("company/organisation name",
+                                      check_style),
                             Paragraph(
-                                pdf_paragraph_text(organisation_name), body_style
+                                pdf_paragraph_text(
+                                    organisation_name), body_style
                             ),
                         ]
                     ],
@@ -3901,10 +4722,12 @@ def write_pdf_report(
                             ),
                         ],
                     ],
-                    colWidths=[column_widths[2] / 2 - 4, column_widths[2] / 2 - 4],
+                    colWidths=[column_widths[2] / 2 -
+                               4, column_widths[2] / 2 - 4],
                     style=TableStyle(
                         [
-                            ("BACKGROUND", (0, 0), (-1, 0), palette["LIGHTBLUE"]),
+                            ("BACKGROUND", (0, 0), (-1, 0),
+                             palette["LIGHTBLUE"]),
                             ("GRID", (0, 0), (-1, -1), 0.5, palette["BORDER"]),
                             ("VALIGN", (0, 0), (-1, -1), "TOP"),
                             ("LEFTPADDING", (0, 0), (-1, -1), 4),
@@ -3916,8 +4739,10 @@ def write_pdf_report(
                 )
                 outputs: list[object] = [comparison]
                 if row.output:
-                    outputs.append(Paragraph(pdf_paragraph_text(row.output), body_style))
-                output_cell: object = outputs[0] if len(outputs) == 1 else outputs
+                    outputs.append(
+                        Paragraph(pdf_paragraph_text(row.output), body_style))
+                output_cell: object = outputs[0] if len(
+                    outputs) == 1 else outputs
                 table_data.append(
                     [
                         Paragraph(pdf_paragraph_text(row.name), check_style),
@@ -3928,12 +4753,14 @@ def write_pdf_report(
                 continue
 
             if is_blueprint_section:
-                sections = "\n".join(row.backend_sections or ()) or row.output or "-"
+                sections = "\n".join(
+                    row.backend_sections or ()) or row.output or "-"
                 table_data.append(
                     [
                         Paragraph(pdf_paragraph_text(row.name), check_style),
                         Paragraph(
-                            pdf_paragraph_text(row.backend_name or "-"), body_style
+                            pdf_paragraph_text(
+                                row.backend_name or "-"), body_style
                         ),
                         Paragraph(pdf_paragraph_text(sections), body_style),
                     ]
@@ -3945,7 +4772,8 @@ def write_pdf_report(
                     [
                         Paragraph(pdf_paragraph_text(row.name), check_style),
                         Paragraph(
-                            pdf_paragraph_text(row.hostconfig_name or "-"), body_style
+                            pdf_paragraph_text(
+                                row.hostconfig_name or "-"), body_style
                         ),
                         Paragraph(
                             pdf_paragraph_text(
@@ -3963,7 +4791,8 @@ def write_pdf_report(
                 table_data.append(
                     [
                         Paragraph(pdf_paragraph_text(row_name), check_style),
-                        status_paragraph(row.status if chunk_index == 0 else ""),
+                        status_paragraph(
+                            row.status if chunk_index == 0 else ""),
                         Paragraph(pdf_paragraph_text(chunk), body_style),
                     ]
                 )
@@ -4123,6 +4952,7 @@ def run_selected_checks(
         "list-vm-mpath",
         "check-glance-mount",
         "check-control-plane",
+        "check-cpu-model",
     }
     if run_all_optional:
         standalone.update(
@@ -4131,18 +4961,21 @@ def run_selected_checks(
                 "list-nvme-vm",
                 "list-vm-mpath",
                 "check-glance-mount",
+                "check-cpu-model",
             }
         )
     if standalone:
         if "check-mpath-orphan" in standalone:
             reports.append(("MULTIPATH ORPHANS", check_multipath_orphans()))
         if "list-nvme-vm" in standalone:
-            reports.append(("VM NVME ATTACHMENTS", check_vm_nvme_attachments()))
+            reports.append(
+                ("VM NVME ATTACHMENTS", check_vm_nvme_attachments()))
         if "list-vm-mpath" in standalone:
             reports.append(("VM DISK MULTIPATH", check_vm_disk_multipath()))
         if "check-glance-mount" in standalone:
             reports.append(
-                ("GLANCE IMAGE MOUNT", check_glance_mount(arguments.glance_mount_dir))
+                ("GLANCE IMAGE MOUNT", check_glance_mount(
+                    arguments.glance_mount_dir))
             )
         if "check-control-plane" in standalone:
             reports.extend(
@@ -4151,15 +4984,21 @@ def run_selected_checks(
                     region=arguments.region,
                 )
             )
+        if "check-cpu-model" in standalone:
+            reports.append(("CPU MODEL", check_cpu_model()))
+            if arguments.fleet:
+                reports.extend(cpu_fleet_reports(region=arguments.region))
         if not run_all_optional:
             if arguments.nvme_config:
-                reports.append(("NVME CONFIGURATION", check_nvme_configuration()))
+                reports.append(
+                    ("NVME CONFIGURATION", check_nvme_configuration()))
             return reports
     if arguments.uuid:
         reports.append(("VIRSH VM", check_virsh_vm(arguments.uuid)))
         if not arguments.run_all:
             if arguments.nvme_config:
-                reports.append(("NVME CONFIGURATION", check_nvme_configuration()))
+                reports.append(
+                    ("NVME CONFIGURATION", check_nvme_configuration()))
             return reports
 
     if "check-sudoers" in actions and (
@@ -4229,15 +5068,22 @@ def main() -> int:
     parser = build_parser()
     arguments = parser.parse_args(normalize_legacy_arguments(sys.argv[1:]))
     arguments.actions = validate_actions(parser, arguments.actions)
+    if arguments.fleet and "check-cpu-model" not in arguments.actions:
+        parser.error("--fleet requires the check-cpu-model argument")
     if (
         arguments.region is not None
         and "check-control-plane" not in arguments.actions
+        and not arguments.fleet
     ):
-        parser.error("--region requires the check-control-plane argument")
-    if arguments.hosts and "check-control-plane" not in arguments.actions:
-        parser.error("--hosts requires the check-control-plane argument")
+        parser.error(
+            "--region requires check-control-plane or check-cpu-model --fleet"
+        )
+    # Check the --run-all conflict first: --run-all never adds
+    # check-control-plane, so the requirement check would otherwise mask it.
     if arguments.hosts and arguments.run_all:
         parser.error("--hosts cannot be combined with --run-all")
+    if arguments.hosts and "check-control-plane" not in arguments.actions:
+        parser.error("--hosts requires the check-control-plane argument")
     if arguments.hosts and arguments.storage_check and not arguments.run_all:
         parser.error("--hosts cannot be combined with --storage-check")
     if arguments.org is not None and not (
@@ -4249,8 +5095,18 @@ def main() -> int:
         and arguments.resource_isolate_settings
         and not arguments.run_all
     ):
-        parser.error("--hosts cannot be combined with --resource-isolate-settings")
-    if "check-control-plane" in arguments.actions and not arguments.run_all:
+        parser.error(
+            "--hosts cannot be combined with --resource-isolate-settings")
+    needs_openstack = arguments.fleet or (
+        "check-control-plane" in arguments.actions and not arguments.run_all
+    )
+    if arguments.insecure and not needs_openstack:
+        parser.error(
+            "--insecure requires check-control-plane or check-cpu-model --fleet"
+        )
+    global OPENSTACK_INSECURE
+    OPENSTACK_INSECURE = arguments.insecure
+    if needs_openstack:
         try:
             for variable_name in REQUIRED_OPENSTACK_ENVIRONMENT:
                 required_environment_value(variable_name)
@@ -4270,6 +5126,11 @@ def main() -> int:
     )
 
     console = Console(record=True)
+    if OPENSTACK_INSECURE:
+        console.print(
+            "[bold yellow]WARNING:[/bold yellow] TLS certificate verification "
+            "is disabled for OpenStack API calls (--insecure)."
+        )
     host_name = socket.gethostname().split(".")[0]
     generated_at = dt.datetime.now().astimezone()
     try:
@@ -4278,7 +5139,8 @@ def main() -> int:
         elif resource_isolation_only:
             reports = resource_isolation_reports()
             if arguments.nvme_config:
-                reports.append(("NVME CONFIGURATION", check_nvme_configuration()))
+                reports.append(
+                    ("NVME CONFIGURATION", check_nvme_configuration()))
         elif sudoers_only:
             reports = [("PASSWORDLESS SUDO", check_sudoers())]
         else:
@@ -4313,7 +5175,8 @@ def main() -> int:
     if text_destination:
         try:
             text_destination.parent.mkdir(parents=True, exist_ok=True)
-            text_destination.write_text(console.export_text(), encoding="utf-8")
+            text_destination.write_text(
+                console.export_text(), encoding="utf-8")
         except OSError as error:
             console.print(
                 f"[bold red]ERROR:[/bold red] cannot write {text_destination}: {error}"
@@ -4355,9 +5218,11 @@ def main() -> int:
                 f"[bold red]ERROR:[/bold red] cannot write {json_destination}: {error}"
             )
             return 2
-        console.print(f"JSON report written to [cyan]{json_destination}[/cyan]")
+        console.print(
+            f"JSON report written to [cyan]{json_destination}[/cyan]")
 
-    failed = any(row.status in {"FAIL", "ERROR"} for _, rows in reports for row in rows)
+    failed = any(row.status in {"FAIL", "ERROR"}
+                 for _, rows in reports for row in rows)
     return 1 if failed else 0
 
 

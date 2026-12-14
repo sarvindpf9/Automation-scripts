@@ -129,21 +129,23 @@ class FakeOpenStack:
             self.ports.pop(sub[2], None)
             self.deleted.append(sub[2])
             return 0, None
-        if sub[:4] == ["network", "trunk", "subport", "add"]:
-            # openstack network trunk subport add --segmentation-type T --segmentation-id N <trunk> <port>
-            _, trunk = self._find(self.trunks, sub[-2])
+        if sub[:3] == ["network", "trunk", "set"]:
+            # openstack network trunk set --subport port=P,segmentation-type=T,segmentation-id=N <trunk>
+            _, trunk = self._find(self.trunks, sub[-1])
             if trunk is None:
                 return 1, "No Trunk found"
-            seg = int(sub[sub.index("--segmentation-id") + 1])
+            spec = dict(kv.split("=", 1) for kv in sub[sub.index("--subport") + 1].split(","))
+            seg = int(spec["segmentation-id"])
             if any(int(s["segmentation_id"]) == seg for s in trunk["sub_ports"]):
                 return 1, "segmentation id already in use"
             trunk["sub_ports"].append(
-                {"port_id": sub[-1], "segmentation_id": seg,
-                 "segmentation_type": sub[sub.index("--segmentation-type") + 1]}
+                {"port_id": spec["port"], "segmentation_id": seg,
+                 "segmentation_type": spec["segmentation-type"]}
             )
             return 0, None
-        if sub[:4] == ["network", "trunk", "subport", "list"]:
-            _, trunk = self._find(self.trunks, sub[4])
+        if sub[:3] == ["network", "subport", "list"]:
+            # openstack network subport list --trunk <trunk>
+            _, trunk = self._find(self.trunks, sub[sub.index("--trunk") + 1])
             if trunk is None:
                 return 1, "No Trunk found"
             return 0, [{"Port": s["port_id"], "Segmentation Type": s["segmentation_type"],
@@ -172,7 +174,7 @@ class FakeOpenStack:
         return [c for c in self.calls if c[1:3] == ["network", "create"]]
 
     def mutating_calls(self) -> list[list[str]]:
-        words = ("create", "delete", "add")
+        words = ("create", "delete", "set")
         return [c for c in self.calls if any(w in c[1:5] for w in words)]
 
 
@@ -187,6 +189,11 @@ class _NonProvider(set):
         for rec in self._fake.nets.values():
             if rec["name"] == name:
                 rec["physnet"] = None
+
+
+def subport_spec(call: list[str]) -> dict[str, str]:
+    """Parse the --subport value of a 'network trunk set' call."""
+    return dict(kv.split("=", 1) for kv in call[call.index("--subport") + 1].split(","))
 
 
 def run(args: list[str], fake: FakeOpenStack):
@@ -305,7 +312,7 @@ class WorkflowTests(unittest.TestCase):
         idx = lambda pred: next(i for i, c in enumerate(fake.calls) if pred(c))
         parent = idx(lambda c: c[1:3] == ["port", "create"])
         trunk = idx(lambda c: c[1:4] == ["network", "trunk", "create"])
-        first_add = idx(lambda c: c[1:5] == ["network", "trunk", "subport", "add"])
+        first_add = idx(lambda c: c[1:4] == ["network", "trunk", "set"])
         self.assertLess(parent, trunk)
         self.assertLess(trunk, first_add)
 
@@ -347,13 +354,13 @@ class SingleTrunkTests(unittest.TestCase):
     def test_every_vlan_attached_via_subport_add_with_trunk_and_port_ids(self) -> None:
         fake = FakeOpenStack()
         run(["--vlans", "100,200", "--net-names", "a,b", "--parent-network", "parent-net"], fake)
-        adds = fake.calls_matching("subport", "add")
+        adds = fake.calls_matching("trunk", "set")
         self.assertEqual(len(adds), 2)
         (trunk_id,) = fake.trunks
         for call in adds:
-            self.assertEqual(call[-2], trunk_id)
-            self.assertIn(call[-1], fake.ports)
-            self.assertEqual(call[call.index("--segmentation-type") + 1], "vlan")
+            self.assertEqual(call[-1], trunk_id)
+            self.assertIn(subport_spec(call)["port"], fake.ports)
+            self.assertEqual(subport_spec(call)["segmentation-type"], "vlan")
         # the trunk's parent is the parent port, not a sub-port
         self.assertIn("parent-port", fake.ports[fake.trunks[trunk_id]["port_id"]]["name"])
 
@@ -371,7 +378,7 @@ class RollbackTests(unittest.TestCase):
     ARGS = ["--parent-network", "parent-net"]
 
     def test_all_vlans_fail_removes_trunk_parent_port_subport_and_network(self) -> None:
-        fake = FakeOpenStack(fail_on="trunk subport add")
+        fake = FakeOpenStack(fail_on="trunk set")
         reports, failed = run(["--vlans", "100", "--net-names", "n1", *self.ARGS], fake)
         self.assertTrue(failed)
         self.assertEqual(fake.ports, {})
@@ -385,7 +392,7 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(kinds, ["port", "network", "trunk", "port"])
 
     def test_partial_failure_keeps_trunk_and_good_vlans(self) -> None:
-        fake = FakeOpenStack(fail_on="--segmentation-id 100")
+        fake = FakeOpenStack(fail_on="segmentation-id=100")
         reports, failed = run(["--vlans", "100,200", "--net-names", "n1,n2", *self.ARGS], fake)
         self.assertTrue(failed)
         (trunk,) = fake.trunks.values()
@@ -403,20 +410,20 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(section(reports, "ROLLBACK")[0].status, "OK")
 
     def test_existing_network_is_never_deleted(self) -> None:
-        fake = FakeOpenStack(existing_vlans={100: [("uuid-x", "legacy")]}, fail_on="trunk subport add")
+        fake = FakeOpenStack(existing_vlans={100: [("uuid-x", "legacy")]}, fail_on="trunk set")
         run(["--vlans", "100", "--net-names", "n1", *self.ARGS], fake)
         self.assertIn("uuid-x", fake.nets)
         self.assertNotIn("uuid-x", fake.deleted)
 
     def test_only_ledger_uuids_are_deleted(self) -> None:
-        fake = FakeOpenStack(fail_on="trunk subport add")
+        fake = FakeOpenStack(fail_on="trunk set")
         fake.ports["pre-existing"] = {"id": "pre-existing", "name": "mine", "mac_address": "x", "network_id": "n"}
         run(["--vlans", "100", "--net-names", "n1", *self.ARGS], fake)
         self.assertIn("pre-existing", fake.ports)
         self.assertNotIn("pre-existing", fake.deleted)
 
     def test_no_rollback_keeps_resources_and_lists_them(self) -> None:
-        fake = FakeOpenStack(fail_on="trunk subport add")
+        fake = FakeOpenStack(fail_on="trunk set")
         reports, failed = run(["--vlans", "100", "--net-names", "n1", *self.ARGS, "--no-rollback"], fake)
         self.assertTrue(failed)
         self.assertFalse(fake.deleted)
@@ -433,7 +440,7 @@ class RollbackTests(unittest.TestCase):
                     return TPC.CommandResult(tuple(args), 1, "", "cannot delete")
                 return super().__call__(args, **kw)
 
-        both = DeleteFails(fail_on="subport add")
+        both = DeleteFails(fail_on="trunk set")
         reports, _ = run(["--vlans", "100", "--net-names", "n1", *self.ARGS], both)
         rows = section(reports, "ROLLBACK")
         self.assertIn("FAIL", [r.status for r in rows])
@@ -470,7 +477,7 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(len(fake.created_nets), 1)
 
     def test_timeout_on_subport_add_is_reconciled_not_rolled_back(self) -> None:
-        fake = FakeOpenStack(timeout_on="subport add")
+        fake = FakeOpenStack(timeout_on="trunk set")
         reports, failed = run(["--vlans", "100", "--net-names", "n1", "--parent-network", "parent-net"], fake)
         self.assertFalse(failed)
         self.assertFalse(fake.deleted)
@@ -595,12 +602,13 @@ class AddVlansTests(unittest.TestCase):
     def test_add_command_syntax(self) -> None:
         fake = self.make_fake()
         run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
-        (add,) = fake.calls_matching("subport", "add")
-        self.assertEqual(add[1:5], ["network", "trunk", "subport", "add"])
-        self.assertEqual(add[add.index("--segmentation-type") + 1], "vlan")
-        self.assertEqual(add[add.index("--segmentation-id") + 1], "200")
-        self.assertEqual(add[-2], "trunk-uuid")
-        self.assertNotIn("-f", add)  # 'subport add' accepts no output formatter
+        (add,) = fake.calls_matching("trunk", "set")
+        self.assertEqual(add[1:4], ["network", "trunk", "set"])
+        spec = subport_spec(add)
+        self.assertEqual((spec["segmentation-type"], spec["segmentation-id"]), ("vlan", "200"))
+        self.assertTrue(spec["port"])
+        self.assertEqual(add[-1], "trunk-uuid")  # <trunk> is the last positional
+        self.assertNotIn("-f", add)  # 'trunk set' prints nothing, no output formatter
 
     def test_second_run_is_idempotent(self) -> None:
         fake = self.make_fake()
@@ -613,7 +621,7 @@ class AddVlansTests(unittest.TestCase):
         self.assertEqual(section(reports, "SUB-PORTS")[0].status, "WARN")
 
     def test_attach_failure_rolls_back_only_this_vlans_resources(self) -> None:
-        fake = self.make_fake(fail_on="--segmentation-id 200")
+        fake = self.make_fake(fail_on="segmentation-id=200")
         ports_before = set(fake.ports)
         reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
         self.assertTrue(failed)
@@ -630,7 +638,7 @@ class AddVlansTests(unittest.TestCase):
         self.assertFalse(fake.mutating_calls())
         row = section(reports, "SUB-PORTS")[1]
         self.assertEqual(row.status, "INFO")
-        self.assertIn("openstack network trunk subport add", row.output)
+        self.assertIn("openstack network trunk set --subport", row.output)
         self.assertIn("openstack port create", row.output)
         self.assertNotIn("CREATED RESOURCES", dict(reports))
 
@@ -640,7 +648,7 @@ class AddVlansTests(unittest.TestCase):
         self.assertEqual(section(reports, "TRUNK")[0].status, "FAIL")
 
     def test_unreadable_subport_list_fails_before_changes(self) -> None:
-        fake = self.make_fake(fail_on="subport list")
+        fake = self.make_fake(fail_on="network subport list")
         reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n"], fake)
         self.assertTrue(failed)
         self.assertFalse(fake.mutating_calls())
@@ -669,7 +677,7 @@ class AddVlansTests(unittest.TestCase):
                 code = TPC.main([*self.ARGS, "--vlans", "200", "--net-names", "n200", *extra])
             self.assertEqual(code, expected)
             self.assertIn("ADD VLANS", out.getvalue())
-        fake = self.make_fake(fail_on="--segmentation-id 200")
+        fake = self.make_fake(fail_on="segmentation-id=200")
         with patch.object(TPC, "run_command", fake), patch.object(
             TPC, "preflight", return_value=[]
         ), contextlib.redirect_stdout(io.StringIO()):
@@ -879,9 +887,9 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual([r.status for r in section(reports, "VLAN PROVIDER NETWORKS")], ["WARN", "INFO"])
         ports = section(reports, "SUB-PORTS")
         self.assertIn("<PARENT_PORT_MAC>", ports[0].output)
-        self.assertIn("openstack network trunk subport add", ports[0].output)
-        self.assertIn("--segmentation-id 100", ports[0].output)
-        self.assertIn("--segmentation-id 200", ports[1].output)
+        self.assertIn("openstack network trunk set --subport", ports[0].output)
+        self.assertIn("segmentation-id=100", ports[0].output)
+        self.assertIn("segmentation-id=200", ports[1].output)
         self.assertNotIn("CREATED RESOURCES", dict(reports))
         self.assertNotIn("ROLLBACK", dict(reports))
 
@@ -901,8 +909,8 @@ class DryRunTests(unittest.TestCase):
 
     def test_rollback_flag_does_not_leak_into_next_run(self) -> None:
         run(["--vlans", "100", "--net-names", "n1", "--parent-network", "parent-net", "--no-rollback"],
-            FakeOpenStack(fail_on="subport add"))
-        fake = FakeOpenStack(fail_on="subport add")
+            FakeOpenStack(fail_on="trunk set"))
+        fake = FakeOpenStack(fail_on="trunk set")
         run(["--vlans", "100", "--net-names", "n1", "--parent-network", "parent-net"], fake)
         self.assertTrue(fake.deleted)
 
@@ -923,6 +931,298 @@ class RunCommandTests(unittest.TestCase):
         self.assertTrue(TPC.is_timeout("timed out after 120s: openstack port create"))
         self.assertFalse(TPC.is_timeout("rc=1: boom"))
         self.assertFalse(TPC.is_timeout(None))
+
+
+class AddVlansGapTests(unittest.TestCase):
+    """Edge and failure paths of add mode (created sub-ports)."""
+
+    ARGS = ["--trunk-port", "trunk-port-1"]
+
+    def make_fake(self, **kwargs) -> FakeOpenStack:
+        return AddVlansTests().make_fake(**kwargs)
+
+    def test_trunk_by_uuid(self) -> None:
+        fake = self.make_fake()
+        reports, failed = run_add(["--trunk-port", "trunk-uuid", "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertFalse(failed)
+        self.assertEqual(len(fake.trunks["trunk-uuid"]["sub_ports"]), 2)
+
+    def test_partial_success_keeps_good_vlan_and_reports_failure(self) -> None:
+        fake = self.make_fake(fail_on="segmentation-id=200")
+        reports, failed = run_add([*self.ARGS, "--vlans", "200,300", "--net-names", "n200,n300"], fake)
+        self.assertTrue(failed)
+        ids = sorted(s["segmentation_id"] for s in fake.trunks["trunk-uuid"]["sub_ports"])
+        self.assertEqual(ids, [100, 300])
+        self.assertEqual([r.status for r in section(reports, "SUB-PORTS")], ["FAIL", "OK"])
+        self.assertTrue(any(n["name"] == "n300" for n in fake.nets.values()))
+        self.assertFalse(any(n["name"] == "n200" for n in fake.nets.values()))  # rolled back
+
+    def test_port_create_failure_rolls_back_new_network(self) -> None:
+        fake = self.make_fake(fail_on="port create")
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertTrue(failed)
+        self.assertFalse(any(n["name"] == "n200" for n in fake.nets.values()))
+        self.assertEqual([r.name.split(":")[0] for r in section(reports, "ROLLBACK")], ["network"])
+        self.assertEqual(len(fake.trunks["trunk-uuid"]["sub_ports"]), 1)
+
+    def test_port_create_failure_keeps_existing_network(self) -> None:
+        fake = self.make_fake(fail_on="port create", existing_vlans={200: [("uuid-200", "net-200")]})
+        run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertIn("uuid-200", fake.nets)
+
+    def test_unreadable_parent_port_fails_before_changes(self) -> None:
+        fake = self.make_fake()
+        del fake.ports["p-parent"]
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n"], fake)
+        self.assertTrue(failed)
+        self.assertIn("cannot read parent port", section(reports, "TRUNK")[0].output)
+        self.assertFalse(fake.mutating_calls())
+
+    def test_unresolvable_parent_network_fails_unless_physnet_given(self) -> None:
+        fake = self.make_fake()
+        fake.ports["p-parent"]["network_id"] = "gone"
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n"], fake)
+        self.assertTrue(failed)
+        self.assertIn("cannot resolve the parent port's network", section(reports, "TRUNK")[0].output)
+        self.assertFalse(fake.mutating_calls())
+        fake = self.make_fake()
+        fake.ports["p-parent"]["network_id"] = "gone"
+        _, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n",
+                             "--provider-physical", "vmnet2"], fake)
+        self.assertFalse(failed)
+
+    def test_new_network_name_already_taken_fails_that_vlan(self) -> None:
+        fake = FakeOpenStack(networks={"parent-net": "uuid-parent-net", "taken": "uuid-taken"})
+        template = self.make_fake()
+        fake.ports, fake.trunks = template.ports, template.trunks
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "taken"], fake)
+        self.assertTrue(failed)
+        self.assertIn("already exists", section(reports, "VLAN PROVIDER NETWORKS")[0].output)
+        self.assertFalse(fake.mutating_calls())
+
+    def test_timeout_on_subport_add_is_reconciled(self) -> None:
+        fake = self.make_fake(timeout_on="trunk set")
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertFalse(failed)
+        self.assertEqual(section(reports, "SUB-PORTS")[0].status, "OK")
+        self.assertEqual(len(fake.trunks["trunk-uuid"]["sub_ports"]), 2)
+
+    def test_non_active_trunk_warns_but_proceeds(self) -> None:
+        fake = self.make_fake()
+        fake.trunks["trunk-uuid"]["status"] = "ERROR"
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertFalse(failed)
+        self.assertEqual(section(reports, "TRUNK")[0].status, "WARN")
+        self.assertIn("Status: ERROR", section(reports, "TRUNK")[0].output)
+
+    def test_bound_vlan_is_not_looked_up(self) -> None:
+        fake = self.make_fake()
+        run_add([*self.ARGS, "--vlans", "100,200", "--net-names", "x,n200"], fake)
+        looked_up = [c for c in fake.calls if "--provider-segment" in c and "list" in c]
+        self.assertEqual([c[c.index("--provider-segment") + 1] for c in looked_up], ["200"])
+
+    def test_existing_network_on_other_physnet_is_not_reused(self) -> None:
+        fake = self.make_fake(existing_vlans={200: [("uuid-200", "net-200")]})
+        fake.nets["uuid-200"]["physnet"] = "other"
+        reports, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200"], fake)
+        self.assertFalse(failed)
+        (create,) = fake.net_creates()
+        self.assertEqual(create[create.index("--provider-physical-network") + 1], "physnet1")
+        port = fake.calls_matching("port", "create")[0]
+        self.assertNotEqual(port[port.index("--network") + 1], "uuid-200")
+
+    def test_explicit_physnet_can_reuse_network_on_that_physnet(self) -> None:
+        fake = self.make_fake(existing_vlans={200: [("uuid-200", "net-200")]})
+        fake.nets["uuid-200"]["physnet"] = "other"
+        _, failed = run_add([*self.ARGS, "--vlans", "200", "--net-names", "n200",
+                             "--provider-physical", "other"], fake)
+        self.assertFalse(failed)
+        self.assertEqual(fake.net_creates(), [])
+
+
+class UserSubportTests(unittest.TestCase):
+    """--subports: attach ports the user created; the network comes from the VLAN ID."""
+
+    ARGS = ["--trunk-port", "trunk-port-1"]
+
+    def make_fake(self, extra_vlans=None, **kwargs) -> FakeOpenStack:
+        vlans = {200: [("uuid-net-200", "net-200")], 300: [("uuid-net-300", "net-300")]}
+        vlans.update(extra_vlans or {})
+        fake = AddVlansTests().make_fake(existing_vlans=vlans, **kwargs)
+        fake.ports["p-user1"] = {"id": "p-user1", "name": "my-port-200", "network_id": "uuid-net-200",
+                                 "mac_address": "fa:16:3e:11:22:33"}
+        fake.ports["p-user2"] = {"id": "p-user2", "name": "my-port-300", "network_id": "uuid-net-300",
+                                 "mac_address": "fa:16:3e:11:22:44"}
+        return fake
+
+    def add(self, fake, vlans="200", ports="my-port-200", extra=()):
+        return run_add([*self.ARGS, "--vlans", vlans, "--subports", ports, *extra], fake)
+
+    def test_attaches_by_name_and_creates_nothing(self) -> None:
+        fake = self.make_fake()
+        reports, failed = self.add(fake)
+        self.assertFalse(failed)
+        self.assertEqual(section(reports, "SUB-PORTS")[0].status, "OK")
+        self.assertIn("net-200", section(reports, "VLAN PROVIDER NETWORKS")[0].output)
+        self.assertEqual(fake.net_creates(), [])
+        self.assertEqual(fake.calls_matching("port", "create"), [])
+        (add,) = fake.calls_matching("trunk", "set")
+        self.assertEqual(add[-1], "trunk-uuid")
+        self.assertEqual(subport_spec(add),  # port resolved to its UUID
+                         {"port": "p-user1", "segmentation-type": "vlan", "segmentation-id": "200"})
+
+    def test_attaches_by_uuid(self) -> None:
+        fake = self.make_fake()
+        _, failed = self.add(fake, ports="p-user1")
+        self.assertFalse(failed)
+        self.assertEqual(len(fake.trunks["trunk-uuid"]["sub_ports"]), 2)
+
+    def test_several_vlans_positionally_matched(self) -> None:
+        fake = self.make_fake()
+        _, failed = self.add(fake, "200,300", "my-port-200,p-user2")
+        self.assertFalse(failed)
+        bound = {s["segmentation_id"]: s["port_id"] for s in fake.trunks["trunk-uuid"]["sub_ports"]}
+        self.assertEqual(bound, {100: "p-s1", 200: "p-user1", 300: "p-user2"})
+
+    def test_port_in_other_vlans_network_is_rejected(self) -> None:
+        fake = self.make_fake()
+        reports, failed = self.add(fake, "200", "my-port-300")
+        self.assertTrue(failed)
+        self.assertEqual(section(reports, "VLAN PROVIDER NETWORKS")[0].status, "FAIL")
+        self.assertFalse(fake.mutating_calls())
+
+    def test_vlan_without_network_or_unknown_port_is_rejected(self) -> None:
+        for kwargs in ({"vlans": "400"}, {"ports": "nope"}):
+            fake = self.make_fake()
+            _, failed = self.add(fake, **kwargs)
+            self.assertTrue(failed, msg=str(kwargs))
+            self.assertFalse(fake.mutating_calls())
+
+    def test_duplicate_vlan_networks_resolved_by_the_port(self) -> None:
+        fake = self.make_fake()
+        fake.nets["uuid-dup"] = {"name": "dup-200", "vlan": 200, "physnet": "other"}
+        _, failed = self.add(fake)  # port is in net-200, one of the two matches
+        self.assertFalse(failed)
+
+    def test_provider_physical_narrows_the_network_lookup(self) -> None:
+        fake = self.make_fake()
+        fake.nets["uuid-net-200"]["physnet"] = "other"
+        _, failed = self.add(fake, extra=["--provider-physical", "physnet1"])
+        self.assertTrue(failed)  # net-200 is on 'other', so no VLAN 200 network matches
+        self.assertFalse(fake.mutating_calls())
+        _, failed = self.add(fake, extra=["--provider-physical", "other"])
+        self.assertFalse(failed)
+
+    def test_parent_port_cannot_be_a_subport(self) -> None:
+        fake = self.make_fake()
+        fake.ports["p-parent"]["network_id"] = "uuid-net-200"
+        reports, failed = self.add(fake, ports="p-parent")
+        self.assertTrue(failed)
+        self.assertIn("parent port", section(reports, "SUB-PORTS")[0].output)
+        self.assertFalse(fake.mutating_calls())
+
+    def test_vlan_bound_to_other_port_fails_same_port_is_idempotent(self) -> None:
+        fake = self.make_fake(extra_vlans={100: [("uuid-net-100", "net-100")]})
+        fake.ports["p-user3"] = {"id": "p-user3", "name": "p3", "network_id": "uuid-net-100"}
+        reports, failed = self.add(fake, "100", "p3")
+        self.assertTrue(failed)
+        self.assertIn("already on trunk", section(reports, "SUB-PORTS")[0].output)
+        fake.ports["p-s1"] = {"id": "p-s1", "name": "s1", "network_id": "uuid-net-100"}
+        reports, failed = self.add(fake, "100", "s1")
+        self.assertFalse(failed)
+        self.assertEqual(section(reports, "SUB-PORTS")[0].status, "WARN")
+        self.assertFalse(fake.mutating_calls())
+
+    def test_port_already_on_this_trunk_under_other_vlan_fails(self) -> None:
+        fake = self.make_fake()
+        fake.ports["p-s1"] = {"id": "p-s1", "name": "s1", "network_id": "uuid-net-200"}
+        reports, failed = self.add(fake, "200", "s1")
+        self.assertTrue(failed)
+        self.assertIn("as VLAN 100", section(reports, "SUB-PORTS")[0].output)
+
+    def test_port_owned_by_another_trunk_is_rejected(self) -> None:
+        for key, value in (("device_owner", "trunk:subport"), ("trunk_details", {"trunk_id": "x"})):
+            fake = self.make_fake()
+            fake.ports["p-user1"][key] = value
+            _, failed = self.add(fake)
+            self.assertTrue(failed, msg=key)
+            self.assertFalse(fake.mutating_calls())
+
+    def test_attach_failure_leaves_port_untouched_and_deletes_nothing(self) -> None:
+        fake = self.make_fake(fail_on="segmentation-id=200")
+        reports, failed = self.add(fake)
+        self.assertTrue(failed)
+        self.assertIn("p-user1", fake.ports)
+        self.assertEqual(fake.deleted, [])
+        self.assertNotIn("ROLLBACK", dict(reports))
+
+    def test_one_bad_port_does_not_stop_the_others(self) -> None:
+        fake = self.make_fake()
+        reports, failed = self.add(fake, "200,300", "nope,p-user2")
+        self.assertTrue(failed)
+        self.assertEqual([r.status for r in section(reports, "SUB-PORTS")], ["FAIL", "OK"])
+
+    def test_dry_run_plans_only_subport_add(self) -> None:
+        fake = self.make_fake()
+        reports, failed = self.add(fake, extra=["--dry-run"])
+        self.assertFalse(failed)
+        self.assertFalse(fake.mutating_calls())
+        row = section(reports, "SUB-PORTS")[0]
+        self.assertEqual(row.status, "INFO")
+        self.assertIn("openstack network trunk set --subport", row.output)
+        self.assertNotIn("port create", row.output)
+
+    def test_second_run_is_idempotent(self) -> None:
+        fake = self.make_fake()
+        self.add(fake)
+        before = len(fake.mutating_calls())
+        reports, failed = self.add(fake)
+        self.assertFalse(failed)
+        self.assertEqual(len(fake.mutating_calls()), before)
+        self.assertEqual(section(reports, "SUB-PORTS")[0].status, "WARN")
+
+    def test_main_exit_codes(self) -> None:
+        base = [*self.ARGS, "--vlans", "200", "--subports", "my-port-200"]
+        for extra, expected in (([], 0), (["--dry-run"], 0)):
+            fake = self.make_fake()
+            with patch.object(TPC, "run_command", fake), patch.object(
+                TPC, "preflight", return_value=[]
+            ), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(TPC.main([*base, *extra]), expected)
+            self.assertIn("ADD VLANS", out.getvalue())
+        fake = self.make_fake(fail_on="segmentation-id=200")
+        with patch.object(TPC, "run_command", fake), patch.object(
+            TPC, "preflight", return_value=[]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(TPC.main(base), 1)
+
+
+class SubportArgumentTests(unittest.TestCase):
+    BASE = ["--trunk-port", "t", "--vlans", "100,200"]
+
+    def test_valid_without_net_names(self) -> None:
+        arguments = parse_quiet([*self.BASE, "--subports", "p1,p2"])
+        self.assertEqual(arguments.subports, ["p1", "p2"])
+        self.assertIsNone(arguments.net_names)
+
+    def test_rejected_combinations(self) -> None:
+        bad = (
+            [*self.BASE, "--net-names", "a,b", "--subports", "p1,p2"],  # --net-names not allowed
+            [*self.BASE, "--subports", "p1"],  # count mismatch
+            [*self.BASE, "--subports", "p1,p1"],  # duplicate port
+            ["--trunk-port", "t", "--subports", "p1"],  # no --vlans
+            ["--vlans", "100", "--net-names", "a", "--parent-network", "p", "--subports", "p1"],  # create mode
+            ["--vlans", "100", "--parent-network", "p", "--subports", "p1"],
+            ["--list-trunk", "--subports", "p1"],
+            [*self.BASE, "--parent-network", "p", "--subports", "p1,p2"],
+        )
+        for args in bad:
+            with self.assertRaises(SystemExit, msg=str(args)):
+                parse_quiet(args)
+
+    def test_net_names_still_required_without_subports(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse_quiet(self.BASE)
 
 
 if __name__ == "__main__":

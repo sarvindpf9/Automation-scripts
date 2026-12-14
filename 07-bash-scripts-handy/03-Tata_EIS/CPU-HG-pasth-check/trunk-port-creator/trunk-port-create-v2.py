@@ -8,14 +8,21 @@ Create flow (one pass, mutating steps only after all read-only checks pass):
   4. Create the parent port (no IP, no security group, port security disabled)
      and ONE trunk on it (Neutron allows a single trunk per parent port).
   5. Per VLAN: create the provider network if absent, create a sub-port using the
-     parent port's MAC, attach it with 'network trunk subport add'.
+     parent port's MAC, attach it with 'network trunk set --subport'.
      Names: <parent-net>-parent-port-<ID>, trunk-port-<ID>, vlan-subport-<VLAN>-<ID>.
   Everything created is tracked; a failed VLAN rolls back only what it created,
   and if no VLAN attaches the empty trunk and parent port are removed too
   (--no-rollback keeps everything for debugging).
 
 --trunk-port <name|UUID> together with --vlans/--net-names adds VLANs to an
-existing trunk (VLANs already on it are skipped; re-running is safe).
+existing trunk (VLANs already on it are skipped; re-running is safe). The VLAN
+network is looked up on the parent port's physical network (or --provider-physical);
+a network on another physical network is not reused, a new one is created instead.
+
+--subports <name|UUID,...> (add mode only) attaches ports YOU created instead of
+creating new ones, positionally matched to --vlans. --net-names is not used: the
+network of each VLAN is looked up from the VLAN ID and the port must belong to it.
+Nothing is created and nothing is rolled back, the ports are only attached.
 
 --provider-physical <label> restricts the existing-VLAN lookup to that physical
 network and is used for new VLAN networks (default: the parent network's label).
@@ -262,6 +269,18 @@ def parse_vlan_ids(value: str) -> list[int]:
     return vlans
 
 
+def parse_port_refs(value: str) -> list[str]:
+    """Parse comma-separated port names/UUIDs; the same port twice is rejected."""
+
+    refs = split_csv(value)
+    if not refs:
+        raise argparse.ArgumentTypeError("at least one port name or UUID is required")
+    duplicates = sorted({r for r in refs if refs.count(r) > 1})
+    if duplicates:
+        raise argparse.ArgumentTypeError(f"duplicate port(s): {', '.join(duplicates)}")
+    return refs
+
+
 def parse_net_names(value: str) -> list[str]:
     names = split_csv(value)
     if not names:
@@ -287,6 +306,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated network names, positionally matched to --vlans",
     )
     parser.add_argument(
+        "--subports",
+        type=parse_port_refs,
+        help=(
+            "add mode only (with --trunk-port and --vlans; --net-names is not allowed): "
+            "comma-separated names or UUIDs of EXISTING ports to attach as VLAN "
+            "sub-ports, positionally matched to --vlans. The network for each VLAN is "
+            "found from the VLAN ID (narrow with --provider-physical) and the port must "
+            "belong to it. No port or network is created"
+        ),
+    )
+    parser.add_argument(
         "--parent-network",
         help=(
             "name or UUID of an existing provider network; holds the trunk parent "
@@ -308,7 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "name or UUID of an existing trunk. Alone: read-only, prints its VLAN "
             "IDs, sub-port names and network names. With --vlans and --net-names: "
-            "adds those VLANs to the trunk (VLANs already on it are skipped)"
+            "adds those VLANs to the trunk (VLANs already on it are skipped); add "
+            "--subports to attach existing ports instead of creating new ones"
         ),
     )
     read_only.add_argument(
@@ -346,6 +377,7 @@ def validate_arguments(
         "--net-names": arguments.net_names,
         "--parent-network": arguments.parent_network,
         "--provider-physical": arguments.provider_physical,
+        "--subports": arguments.subports,
     }
     if arguments.list_trunk:
         conflicts = [flag for flag, value in create_options.items() if value]
@@ -364,25 +396,35 @@ def validate_arguments(
             )
         return
     if arguments.trunk_port:
-        if arguments.vlans or arguments.net_names:
+        if arguments.vlans or arguments.net_names or arguments.subports:
             # Add-VLANs mode: the parent network comes from the trunk itself.
             if arguments.parent_network:
                 parser.error(
                     "--parent-network is not used with --trunk-port; it is read from the trunk"
                 )
+            if arguments.subports and arguments.net_names:
+                parser.error(
+                    "--net-names is not used with --subports; the network is "
+                    "looked up from each VLAN ID"
+                )
             missing = [
                 flag
-                for flag in ("--vlans", "--net-names")
+                for flag in ("--vlans",) + (() if arguments.subports else ("--net-names",))
                 if not create_options[flag]
             ]
             if missing:
                 parser.error(
                     f"adding VLANs to a trunk also requires: {', '.join(missing)}"
                 )
-            if len(arguments.vlans) != len(arguments.net_names):
+            if not arguments.subports and len(arguments.vlans) != len(arguments.net_names):
                 parser.error(
                     f"--vlans has {len(arguments.vlans)} value(s) but --net-names has "
                     f"{len(arguments.net_names)}; they must match one-to-one"
+                )
+            if arguments.subports and len(arguments.subports) != len(arguments.vlans):
+                parser.error(
+                    f"--vlans has {len(arguments.vlans)} value(s) but --subports has "
+                    f"{len(arguments.subports)}; they must match one-to-one"
                 )
             return
         conflicts = [
@@ -401,6 +443,8 @@ def validate_arguments(
                 f"with {', '.join(conflicts)}"
             )
         return
+    if arguments.subports:
+        parser.error("--subports is only valid with --trunk-port (add mode)")
     missing = [
         flag
         for flag in ("--vlans", "--net-names", "--parent-network")
@@ -507,7 +551,7 @@ def is_timeout(error: str | None) -> bool:
 def run_mutating(args: Sequence[str]) -> str | None:
     """Run a mutating openstack call that prints nothing (no ``-f json``).
 
-    ``network trunk subport add`` and the ``* delete`` commands accept no output
+    ``network trunk set`` and the ``* delete`` commands accept no output
     formatter, so they cannot go through openstack_json(). Returns an error text,
     or None on success. In dry-run the command is only recorded in PLANNED.
     """
@@ -726,9 +770,9 @@ def create_trunk(name: str, parent_port: str) -> tuple[str | None, str | None]:
 
 
 def list_trunk_vlans(trunk: str) -> tuple[dict[str, str], str | None]:
-    """Return {VLAN ID: port UUID} bound to ``trunk`` (``network trunk subport list``)."""
+    """Return {VLAN ID: port UUID} bound to ``trunk`` (``network subport list --trunk``)."""
 
-    payload, error = openstack_json(["network", "trunk", "subport", "list", trunk])
+    payload, error = openstack_json(["network", "subport", "list", "--trunk", trunk])
     if error is not None:
         return {}, error
     if not isinstance(payload, list):
@@ -749,10 +793,10 @@ def subport_add(trunk: str, port: str, vlan_id: int) -> str | None:
 
     error = run_mutating(
         [
-            "network", "trunk", "subport", "add",
-            "--segmentation-type", "vlan",
-            "--segmentation-id", str(vlan_id),
-            trunk, port,
+            "network", "trunk", "set",
+            "--subport",
+            f"port={port},segmentation-type=vlan,segmentation-id={vlan_id}",
+            trunk,
         ]
     )
     if is_timeout(error):
@@ -789,7 +833,7 @@ def attach_vlans(
     bound: dict[str, str],
     ok: str,
 ) -> tuple[list[CheckResult], list[CheckResult], list[CheckResult]]:
-    """Per VLAN: network -> sub-port -> ``trunk subport add``.
+    """Per VLAN: network -> sub-port -> ``trunk set --subport``.
 
     Shared by create mode (empty new trunk) and add mode (existing trunk).
     A failure skips only that VLAN and rolls back what this VLAN created.
@@ -890,7 +934,7 @@ def attach_vlans(
         if error is not None:
             plan.failed = True
             port_rows.append(
-                result(subport_name, "FAIL", f"trunk subport add failed: {error}")
+                result(subport_name, "FAIL", f"trunk set --subport failed: {error}")
             )
             rollback(subport_id, created_network)  # port first, then its network
             continue
@@ -902,7 +946,7 @@ def attach_vlans(
                 with_plan(
                     f"UUID: {subport_id}\nVLAN: {plan.vlan_id}\nMAC: {parent_mac}\n"
                     f"Network UUID: {plan.network_id}\nTrunk: {trunk_name}",
-                    count=2,  # port create + trunk subport add
+                    count=2,  # port create + trunk set --subport
                 ),
             )
         )
@@ -1049,10 +1093,114 @@ def run_workflow(
     return reports + ledger_sections(rollback_rows), any(p.failed for p in plans)
 
 
+def attach_existing_subports(
+    plans: list[VlanPlan],
+    subport_refs: list[str],
+    trunk_id: str,
+    trunk_name: str,
+    parent_port_id: str,
+    bound: dict[str, str],
+    ok: str,
+    physical_network: str | None = None,
+) -> tuple[list[CheckResult], list[CheckResult]]:
+    """Attach user-supplied ports as VLAN sub-ports of an existing trunk.
+
+    The network of each VLAN is looked up from the VLAN ID (optionally narrowed
+    to ``physical_network``); the port must belong to one of the matches.
+
+    Nothing is created, so nothing is rolled back: a port that cannot be
+    attached is simply reported and left untouched. Returns (network rows,
+    sub-port rows).
+    """
+
+    network_rows: list[CheckResult] = []
+    port_rows: list[CheckResult] = []
+
+    for plan, ref in zip(plans, subport_refs):
+        label = f"VLAN {plan.vlan_id}"
+
+        def reject(text: str, name: str = ref, rows: list[CheckResult] = port_rows) -> None:
+            plan.failed = True
+            rows.append(result(name, "FAIL", text))
+
+        port, error = openstack_json(["port", "show", ref])
+        if error is not None or not isinstance(port, dict):
+            reject(f"{label}: port not found: {error or 'bad output'}")
+            continue
+        port_id = field_value(port, "id") or ref
+        port_name = field_value(port, "name") or ref
+
+        # The port must live in the network that carries this VLAN ID.
+        matches, error = find_vlan_networks(plan.vlan_id, physical_network)
+        if error is not None:
+            reject(f"network lookup failed: {error}", label, network_rows)
+            continue
+        if not matches:
+            reject(f"no VLAN network found for VLAN ID {plan.vlan_id}", label, network_rows)
+            continue
+        port_net = field_value(port, "network_id")
+        match = next(((u, n) for u, n in matches if u == port_net), None)
+        if match is None:
+            found = ", ".join(f"{n} ({u})" for u, n in matches)
+            reject(
+                f"port {port_id} is in network {port_net}, not in a VLAN {plan.vlan_id} "
+                f"network; found: {found}",
+                label,
+                network_rows,
+            )
+            continue
+        net_id, net_name = match
+        network_rows.append(
+            result(label, "OK", f"port {port_name} is in network {net_name}\nUUID: {net_id}")
+        )
+
+        on_trunk = next((v for v, p in bound.items() if p == port_id), None)
+        if port_id == parent_port_id:
+            reject(f"{label}: port {port_id} is the parent port of trunk {trunk_name}", port_name)
+        elif str(plan.vlan_id) in bound:
+            if bound[str(plan.vlan_id)] == port_id:
+                port_rows.append(
+                    result(port_name, "WARN", f"{label}: already attached to {trunk_name}; skipped")
+                )
+            else:
+                reject(
+                    f"{label} is already on trunk {trunk_name} with port "
+                    f"{bound[str(plan.vlan_id)]}; {port_id} not attached",
+                    port_name,
+                )
+        elif on_trunk is not None:
+            reject(f"port {port_id} is already on trunk {trunk_name} as VLAN {on_trunk}", port_name)
+        elif field_value(port, "device_owner") == "trunk:subport":
+            reject(f"port {port_id} is already a sub-port of another trunk", port_name)
+        elif port.get("trunk_details"):
+            reject(f"port {port_id} is the parent port of another trunk", port_name)
+        else:
+            error = subport_add(trunk_id, port_id, plan.vlan_id)
+            if error is not None:
+                reject(f"{label}: trunk set --subport failed: {error} (port left untouched)", port_name)
+            else:
+                plan.attached = True
+                port_rows.append(
+                    result(
+                        port_name,
+                        ok,
+                        with_plan(
+                            f"UUID: {port_id}\nVLAN: {plan.vlan_id}\n"
+                            f"Network UUID: {net_id}\nTrunk: {trunk_name}"
+                        ),
+                    )
+                )
+    return network_rows, port_rows
+
+
 def add_vlans_to_trunk(
     arguments: argparse.Namespace,
 ) -> tuple[list[tuple[str, list[CheckResult]]], bool]:
-    """Add mode: attach more VLANs to an existing trunk; bound VLANs are skipped."""
+    """Add mode: attach more VLANs to an existing trunk; bound VLANs are skipped.
+
+    Without --subports the script creates the network (if missing) and a sub-port
+    per VLAN; with --subports it attaches the ports the user supplied.
+    """
 
     global DRY_RUN, ROLLBACK_ENABLED
     DRY_RUN = bool(getattr(arguments, "dry_run", False))
@@ -1060,6 +1208,7 @@ def add_vlans_to_trunk(
     PLANNED.clear()
     LEDGER.clear()
     ok = "INFO" if DRY_RUN else "OK"
+    subport_refs: list[str] = list(getattr(arguments, "subports", None) or [])
 
     def fail(title: str, name: str, text: str):
         return [(title, [result(name, "FAIL", text)])], True
@@ -1070,37 +1219,64 @@ def add_vlans_to_trunk(
     trunk_id = field_value(payload, "id") or arguments.trunk_port
     trunk_name = field_value(payload, "name") or arguments.trunk_port
     parent_port_id = field_value(payload, "port_id") or ""
+    trunk_status = field_value(payload, "status") or "UNKNOWN"
 
-    # Sub-ports must reuse the parent port's MAC; new VLAN networks default to
-    # the parent network's physical network label.
-    port, error = openstack_json(["port", "show", parent_port_id])
-    parent_mac = field_value(port, "mac_address")
-    if error is not None or not parent_mac:
-        return fail("TRUNK", trunk_name, f"cannot read parent port {parent_port_id}: {error or 'no MAC'}")
-    parent, error = resolve_provider_network(field_value(port, "network_id") or "")
-    if parent is None and not arguments.provider_physical:
-        return fail("TRUNK", trunk_name, f"cannot resolve the parent port's network: {error}")
-    vlan_physical = arguments.provider_physical or (parent[2] if parent else "")
+    parent_mac = "-"
+    vlan_physical = ""
+    if not subport_refs:
+        # Created sub-ports must reuse the parent port's MAC; new VLAN networks
+        # default to the parent network's physical network label.
+        port, error = openstack_json(["port", "show", parent_port_id])
+        parent_mac = field_value(port, "mac_address") or ""
+        if error is not None or not parent_mac:
+            return fail("TRUNK", trunk_name, f"cannot read parent port {parent_port_id}: {error or 'no MAC'}")
+        parent, error = resolve_provider_network(field_value(port, "network_id") or "")
+        if parent is None and not arguments.provider_physical:
+            return fail("TRUNK", trunk_name, f"cannot resolve the parent port's network: {error}")
+        vlan_physical = arguments.provider_physical or (parent[2] if parent else "")
 
     bound, error = list_trunk_vlans(trunk_id)
     if error is not None:
         return fail("TRUNK", trunk_name, f"subport list failed: {error}")
+    # Neutron may refuse sub-port changes on a trunk that is not ACTIVE/DOWN; I am
+    # not certain of every release's rule, so this warns instead of blocking.
+    status_ok = trunk_status.upper() in ("ACTIVE", "DOWN")
     reports: list[tuple[str, list[CheckResult]]] = [
         (
             "TRUNK",
             [
                 result(
                     trunk_name,
-                    "OK",
-                    f"UUID: {trunk_id}\nParent port: {parent_port_id}\nMAC: {parent_mac}\n"
-                    f"VLANs already bound: {', '.join(sorted(bound, key=int)) or 'none'}",
+                    "OK" if status_ok else "WARN",
+                    f"UUID: {trunk_id}\nStatus: {trunk_status}"
+                    + ("" if status_ok else " (sub-port changes may be refused)")
+                    + f"\nParent port: {parent_port_id}\n"
+                    + ("" if subport_refs else f"MAC: {parent_mac}\n")
+                    + f"VLANs already bound: {', '.join(sorted(bound, key=int)) or 'none'}",
                 )
             ],
         )
     ]
 
+    if subport_refs:
+        plans = [VlanPlan(v, "") for v in arguments.vlans]  # no network is created
+        network_rows, port_rows = attach_existing_subports(
+            plans, subport_refs, trunk_id, trunk_name, parent_port_id, bound, ok,
+            arguments.provider_physical,
+        )
+        if network_rows:
+            reports.append(("VLAN PROVIDER NETWORKS", network_rows))
+        if port_rows:  # empty when every VLAN failed its network check
+            reports.append(("SUB-PORTS", port_rows))
+        return reports, any(p.failed for p in plans)
+
     plans = [VlanPlan(v, n) for v, n in zip(arguments.vlans, arguments.net_names)]
-    lookup_errors = discover_vlans(plans, arguments.provider_physical)
+    # Look up networks only for VLANs that will actually be attached, and only on
+    # the parent's physical network: a same-VLAN network on another physnet would
+    # give a sub-port that cannot carry the traffic.
+    lookup_errors = discover_vlans(
+        [p for p in plans if str(p.vlan_id) not in bound], vlan_physical
+    )
     run_id, error = choose_run_id(
         [("port", lambda i, v=plan.vlan_id: f"vlan-subport-{v}-{i}") for plan in plans]
     )

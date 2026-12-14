@@ -19,6 +19,7 @@ Python edition of the local Platform9 host health-check utility.
 - `dpkg-query` on Ubuntu or `rpm` on Rocky Linux, RHEL, and AlmaLinux
 - Host utilities used by individual checks, including `ip`, `timedatectl`, `systemctl`, `grpck`, `getent`, `iscsiadm`, `nvme`, `multipath`, `ovs-vsctl`, `virsh`, `readlink`, `stat`, and `curl`
 - The `check-control-plane` action requires a sourced OpenStack RC file with non-empty `OS_USERNAME`, `OS_PASSWORD`, and `OS_AUTH_URL` values, plus a working `openstack` CLI that can issue an authentication token and validate an explicitly requested region
+- The `check-cpu-model --fleet` option requires the same sourced OpenStack RC file variables and `openstack` CLI, an admin-capable OpenStack user (the Nova `os-hypervisors` API is admin-only), and `curl`
 - Root or equivalent read access is recommended because the checks inspect system, Platform9, libvirt, multipath, iSCSI, sudoers, account, `/etc/hosts`, and `/etc/fstab` data
 
 **What it does:**
@@ -35,6 +36,7 @@ Python edition of the local Platform9 host health-check utility.
 10. Checks the filesystems backing active PF9 Glance and Cinder services, including minimum capacity and persistent `/etc/fstab` entries for NFS mounts.
 11. Validates PF9 Nova, Cinder, and Glance override-file ownership and reports required Glance Cinder-store parameters without exposing configured secret values.
 12. Optionally queries Platform9 control-plane APIs for blueprint storage backends, hostconfig network labels, and matching Neutron provider networks grouped by unique network label. With `--hosts`, it also maps hosts to hostconfig profiles and clusters.
+13. Optionally runs `check-cpu-model` to report the physical CPU, libvirt host CPU, host-model guest CPU, and the Nova `[libvirt]` CPU settings validated against what the host can run. With `--fleet`, it also compares the CPU model and feature flags of every hypervisor per cluster through the Nova API.
 
 ### Ubuntu setup
 
@@ -135,6 +137,16 @@ source <OPENSTACK_RC_FILE>
 
 # Select a region and include host mappings
 ./hostinfo_check check-control-plane --hosts --region <REGION_NAME>
+
+# Inspect this host's CPU model and Nova CPU settings for live-migration compatibility
+./hostinfo_check check-cpu-model
+
+# Also compare CPU models of every hypervisor per cluster through the Nova API
+source <OPENSTACK_RC_FILE>
+./hostinfo_check check-cpu-model --fleet
+
+# Fleet comparison in a specific region, against an endpoint with a self-signed certificate
+./hostinfo_check check-cpu-model --fleet --region <REGION_NAME> --insecure
 
 # Inspect one VM by UUID
 ./hostinfo_check --uuid <VM_UUID>
@@ -237,6 +249,14 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 
 **The `check-control-plane` option can be executed from any remote jump host that can reach to the management plane and has the openstack commandline along with the openstack.rc file available.**
 
+### `check-cpu-model`
+
+The `check-cpu-model` argument reports the CPU identity of the local host and how Nova is configured to present it to guests. The `CPU MODEL` section lists the physical CPU, the libvirt host CPU and features, the guest CPU that `host-model` would expose with the usable named models, and the Nova `[libvirt]` settings (`virt_type`, `cpu_mode`, `cpu_models`, `cpu_model`, `cpu_model_extra_flags`) read from `/opt/pf9/etc/nova/conf.d`, validated against what the host can run.
+
+Add `--fleet` to also query the Nova `os-hypervisors` API (compute microversion 2.87, the last to return `cpu_info`) and compare vendor, model, architecture, and feature flags of every hypervisor per PCD cluster, because live migration only happens between hosts of one cluster. This adds the `CPU MODEL CONSISTENCY` and `HYPERVISOR CPU MODELS` sections. `--fleet` requires the sourced OpenStack RC file and an admin user, can be combined with `--region <REGION_NAME>`, and uses `NOVA_API_URL` when set; otherwise the Nova endpoint is derived from `OS_AUTH_URL`.
+
+Add `--insecure` to skip TLS certificate verification for the OpenStack and PCD API calls made by `check-control-plane` and `check-cpu-model --fleet` (for example PCD CE with a self-signed certificate). Use it only on trusted networks.
+
 ### Options
 
 | Flag | Required | Description |
@@ -248,13 +268,16 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 | `list-vm-mpath` | No | Inspects every disk attached to each running VM and reports its dm-multipath mapping and path state, or identifies it as a non-multipath disk. |
 | `check-glance-mount` | No | Runs the standalone Glance mount check. It accepts an optional positional directory or `--glance-mount-dir`. |
 | `check-control-plane` | No | Queries the Platform9 control plane and reports blueprint storage backends, hostconfig network-label mappings, and matching Neutron provider networks. Requires `OS_USERNAME`, `OS_PASSWORD`, and `OS_AUTH_URL` from a sourced OpenStack RC file. |
+| `check-cpu-model` | No | Reports the physical CPU, libvirt host CPU, host-model guest CPU, and Nova `[libvirt]` CPU settings of this host. Add `--fleet` for the per-cluster hypervisor comparison. |
+| `--fleet` | No | Adds the fleet-wide hypervisor CPU comparison to `check-cpu-model` through the Nova API. Requires `check-cpu-model`, the sourced OpenStack RC file, and an admin user. |
+| `--insecure` | No | Skips TLS certificate verification for `check-control-plane` and `check-cpu-model --fleet`. Requires one of them. |
 | `--hosts` | No | Adds hostname, hostconfig-profile, and cluster mappings to `check-control-plane`. It requires that action and cannot be combined with `--run-all`, `--storage-check`, or `--resource-isolate-settings`. |
-| `--region <REGION_NAME>` | No | Overrides `OS_REGION_NAME` for `check-control-plane` and validates the region before collecting reports. When omitted, the existing environment is inherited. Requires `check-control-plane` and can be combined with `--hosts`. |
+| `--region <REGION_NAME>` | No | Overrides `OS_REGION_NAME` for `check-control-plane` or `check-cpu-model --fleet` and validates the region before collecting reports. When omitted, the existing environment is inherited. Requires one of them; with `check-control-plane` it can be combined with `--hosts`. |
 | `--glance-mount-dir <DIRECTORY>` | No | Sets the Glance mount directory. The default is `/var/opt/imagelibrary`. |
 | `--uuid <VM_UUID>` | No | Runs the single-VM libvirt and multipath check when no standalone storage selector is present. |
 | `--virsh` | No | Hidden compatibility flag accepted by the parser. It does not alter check selection or report content. |
 | `--resource-isolate-settings` | No | Runs only the CPU, hugepage, IRQ, KVM, NIC-passthrough, passthrough-resources, and Nova resource-isolation report. |
-| `--all-optional` | No | Runs all optional standalone checks except the passwordless-sudo listing. Resource sections remain gated by `--list-pci` and `--isolcpu`. |
+| `--all-optional` | No | Runs all optional standalone checks (including the local `check-cpu-model`) except the passwordless-sudo listing. Resource sections remain gated by `--list-pci` and `--isolcpu`. |
 | `--run-all` | No | Runs every non-parameterized check: the default suite, passwordless-sudo listing, standalone storage checks, and complete resource-isolation report. It overrides `--storage-check` and `--resource-isolate-settings`; if `--uuid` is also supplied, that VM check is included. |
 | `--list-pci` | No | Adds `PASSTHROUGH RESOURCES` and `NIC PASSTHROUGH CONFIGURATION` to the full report. These sections remain included without this flag in `--storage-check` or `--resource-isolate-settings`, as applicable, and both are included by `--run-all`. |
 | `--isolcpu` | No | Adds `CPU ISOLATION` and `IRQ PLACEMENT` to the full report. `--run-all` includes these sections without this flag. |
@@ -265,7 +288,7 @@ If the script must be run from an approved root shell, source the OpenStack RC f
 | `--pdf` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.pdf`. Requires `reportlab`. |
 | `--json` | No | Writes `hostcheck-<short-hostname>-<YYYYMMDD_HHMMSS>.json`. |
 
-Standalone selectors take precedence over `--uuid` and the full suite. Multiple standalone selectors can be supplied together. `check-control-plane` can run alone or alongside other standalone actions, but it is intentionally excluded from `--run-all`. `--resource-isolate-settings` runs only its specific report. `--all-optional` includes the standalone storage checks in the full suite; add `--list-pci` or `--isolcpu` to include their corresponding gated sections. Unless `--run-all` is present, `--storage-check` takes precedence when combined with other selection flags, including `--all-optional`, and runs only its storage sections. `--run-all` overrides the storage-only and resource-isolation-only modes and includes all resource-isolation sections without the new flags. `--pdf` and `--json` can be combined with terminal-only output, `--log`, or `--output`; every requested format receives the same collected check sections.
+Standalone selectors take precedence over `--uuid` and the full suite. Multiple standalone selectors can be supplied together. `check-control-plane` can run alone or alongside other standalone actions, but it is intentionally excluded from `--run-all`. `--run-all` and `--all-optional` include the local `check-cpu-model` section but never the `--fleet` comparison, which must be requested with `check-cpu-model --fleet` and cannot be combined with `--run-all`. `--resource-isolate-settings` runs only its specific report. `--all-optional` includes the standalone storage checks in the full suite; add `--list-pci` or `--isolcpu` to include their corresponding gated sections. Unless `--run-all` is present, `--storage-check` takes precedence when combined with other selection flags, including `--all-optional`, and runs only its storage sections. `--run-all` overrides the storage-only and resource-isolation-only modes and includes all resource-isolation sections without the new flags. `--pdf` and `--json` can be combined with terminal-only output, `--log`, or `--output`; every requested format receives the same collected check sections.
 
 ### Output and exit behaviour
 
@@ -276,6 +299,7 @@ Standalone selectors take precedence over `--uuid` and the full suite. Multiple 
 - `check-control-plane` exits with an initialization error when a required OpenStack environment variable is empty or missing. API, authentication, response-format, and unresolved hostconfig failures appear in the report and affect the normal report exit status.
 - An invalid or unavailable explicit `--region` produces a `CONTROL PLANE` failure before token issuance or report API requests. Omitting the option preserves the current OpenStack region environment.
 - `check-control-plane --hosts` writes API responses temporarily to `/tmp/host-list.json` and `/tmp/cluster-list.json` with mode `0600`, then removes files created by the process after rendering the report.
+- `check-cpu-model --fleet` exits with an initialization error when a required OpenStack environment variable is empty or missing. A token, Nova API, or non-admin failure appears in the `CPU MODEL CONSISTENCY` section and affects the normal report exit status. `--fleet` without `check-cpu-model`, and `--insecure` without `check-control-plane` or `check-cpu-model --fleet`, exit with code `2`. When `--insecure` is active, a warning that certificate verification is disabled is printed.
 - Control-plane terminal and PDF reports use dedicated columns for storage backends and host mappings. Provider-network rows use the unique network label as the first column and list matching network names and tenant IDs without repeating labels shared by multiple profiles. JSON checks additionally expose `backend_name`, `backend_sections`, `hostconfig_name`, and `cluster_name` fields.
 - Single-line and multiline LVM `filter` and `global_filter` assignments are reported in full. When both are unset, the check reports `WARN`; a missing or unreadable `/etc/lvm/lvm.conf` remains `FAIL`.
 - A Glance mount permission mismatch from the expected mode `744` is reported as `WARN`.
@@ -306,8 +330,9 @@ Terminal and generated reports can expose infrastructure and account details. St
 - help section output:
 ```
 ./hostinfo_check -h
-usage: hostinfo_check.py [-h] [--hosts] [--region REGION] [--uuid UUID]
-                         [--all-optional] [--run-all] [--list-pci] [--isolcpu]
+usage: hostinfo_check.py [-h] [--hosts] [--region REGION] [--insecure]
+                         [--fleet] [--uuid UUID] [--all-optional] [--run-all]
+                         [--list-pci] [--isolcpu]
                          [--resource-isolate-settings] [--storage-check]
                          [--nvme-config]
                          [--glance-mount-dir GLANCE_MOUNT_DIR]
@@ -320,14 +345,21 @@ Run Platform9 host readiness and storage checks.
 positional arguments:
   CHECK                 optional standalone check: check-sudoers, check-mpath-
                         orphan, list-nvme-vm, list-vm-mpath, check-glance-mount,
-                        or check-control-plane (default: None)
+                        check-control-plane, or check-cpu-model (default: None)
 
 options:
   -h, --help            show this help message and exit
   --hosts               include host, hostconfig profile, and cluster mappings;
                         requires check-control-plane (default: False)
-  --region REGION       OpenStack region for check-control-plane; defaults to
-                        OS_REGION_NAME (default: None)
+  --region REGION       OpenStack region for check-control-plane or check-cpu-
+                        model --fleet; defaults to OS_REGION_NAME (default:
+                        None)
+  --insecure            skip TLS certificate verification for check-control-
+                        plane and check-cpu-model --fleet (self-signed
+                        certificates, e.g. PCD CE) (default: False)
+  --fleet               with check-cpu-model, also compare CPU models of every
+                        hypervisor per cluster through the Nova API (needs the
+                        OpenStack RC file and an admin user) (default: False)
   --uuid UUID           check one virsh VM and its multipath disks (default: None)
   --all-optional        run all optional checks, including resource-isolation
                         settings, except the passwordless sudo user listing;
