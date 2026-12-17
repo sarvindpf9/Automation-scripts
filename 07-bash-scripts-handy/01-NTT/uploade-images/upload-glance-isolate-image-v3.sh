@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# This is an updated test script for issue specifically seen for Atturra
 set -Eeuo pipefail
 
 usage() {
