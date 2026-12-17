@@ -1,0 +1,22 @@
+[Unit]
+Description=VictoriaMetrics single-node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=victoriametrics
+Group=victoriametrics
+ExecStart=/usr/local/bin/victoria-metrics-prod \
+  -storageDataPath=/var/lib/victoriametrics/storage \
+  -retentionPeriod=30d \
+  -dedup.minScrapeInterval=2m \
+  -storage.minFreeDiskSpaceBytes=10737418240 \
+  -httpListenAddr=:8428
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

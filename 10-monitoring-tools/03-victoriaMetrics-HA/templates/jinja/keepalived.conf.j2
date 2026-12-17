@@ -1,0 +1,38 @@
+global_defs {
+    router_id {{ router_id }}
+    enable_script_security
+    script_user keepalived_script
+}
+
+vrrp_script chk_vmauth {
+    script "/usr/bin/curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8427/health"
+    interval 2
+    timeout 3
+    fall 3
+    rise 2
+}
+
+vrrp_instance VI_VM {
+    state BACKUP
+    interface {{ vrrp_interface }}
+    virtual_router_id 2
+    priority {{ node.ha_prio }}
+    advert_int 1
+    nopreempt
+    unicast_src_ip {{ node.ip }}
+    unicast_peer {
+{% for peer in vm_host_ip if peer.ip != node.ip %}
+        {{ peer.ip }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ keepalived_ip.ip }}/{{ keepalived_ip.prefix_len }} dev {{ vrrp_interface }}
+    }
+    track_script {
+        chk_vmauth
+    }
+    notify_master "/usr/local/sbin/vm-active-role.sh master" root root
+    notify_backup "/usr/local/sbin/vm-active-role.sh backup" root root
+    notify_fault  "/usr/local/sbin/vm-active-role.sh fault"  root root
+    notify_stop   "/usr/local/sbin/vm-active-role.sh stop"   root root
+}

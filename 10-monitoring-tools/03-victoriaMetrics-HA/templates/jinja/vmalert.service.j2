@@ -1,0 +1,24 @@
+[Unit]
+Description=VictoriaMetrics vmalert (runs on the VIP holder only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=victoriametrics
+Group=victoriametrics
+ExecStart=/usr/local/bin/vmalert-prod \
+  -rule=/etc/victoriametrics/rules/*.yaml \
+  -datasource.url=http://127.0.0.1:8427 \
+  -remoteWrite.url=http://127.0.0.1:8429 \
+  -remoteRead.url=http://127.0.0.1:8427 \
+{% for node in vm_host_ip %}
+  -notifier.url=http://{{ node.ip }}:9093 \
+{% endfor %}
+  -evaluationInterval=2m \
+  -httpListenAddr=:8880
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=5

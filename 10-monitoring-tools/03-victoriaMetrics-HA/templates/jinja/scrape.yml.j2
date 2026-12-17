@@ -1,0 +1,41 @@
+# /etc/victoriametrics/scrape.yml  (vmagent -promscrape.config; identical on every node)
+# No alerting: / rule_files: blocks here - rules are evaluated by vmalert.
+global:
+  scrape_interval: 2m   # must equal -dedup.minScrapeInterval
+
+scrape_configs:
+  - job_name: "node-exporter"
+    file_sd_configs:
+      - files:
+          - "/etc/victoriametrics/targets/node-exporter.json"
+    metric_relabel_configs:
+      - source_labels: ['__name__']
+        regex: 'node_cpu_seconds_total|node_memory_MemAvailable_bytes|node_memory_MemTotal_bytes|node_vmstat_pgmajfault|node_filesystem_avail_bytes|node_filesystem_size_bytes|node_filesystem_files_free|node_filesystem_files|node_network_receive_bytes_total|node_network_transmit_bytes_total|node_network_receive_errs_total|node_network_transmit_errs_total|node_disk_written_bytes_total|node_disk_read_bytes_total|node_network_transmit_drop_total|node_network_receive_drop_total|node_systemd_unit_state'
+        action: 'keep'
+    relabel_configs:
+      # rules/alerts select on job="ne"
+      - action: replace
+        replacement: "ne"
+        target_label: job
+
+  - job_name: "libvirt-exporter"
+    file_sd_configs:
+      - files:
+          - "/etc/victoriametrics/targets/libvirt-exporter.json"
+    metric_relabel_configs:
+      - source_labels: ['__name__']
+        regex: 'libvirt_.+'
+        action: 'keep'
+
+  # Self-monitoring: every node runs victoria-metrics and vmauth.
+  # vmagent and vmalert run on the VIP holder only, so exactly one of each is up.
+  - job_name: "victoriametrics"
+    static_configs:
+      - targets: [{% for node in vm_host_ip %}"{{ node.ip }}:8428"{{ ", " if not loop.last }}{% endfor %}]
+        labels: {component: victoria-metrics}
+      - targets: [{% for node in vm_host_ip %}"{{ node.ip }}:8427"{{ ", " if not loop.last }}{% endfor %}]
+        labels: {component: vmauth}
+      - targets: [{% for node in vm_host_ip %}"{{ node.ip }}:8429"{{ ", " if not loop.last }}{% endfor %}]
+        labels: {component: vmagent}
+      - targets: [{% for node in vm_host_ip %}"{{ node.ip }}:8880"{{ ", " if not loop.last }}{% endfor %}]
+        labels: {component: vmalert}

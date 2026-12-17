@@ -1,0 +1,20 @@
+[Unit]
+Description=VictoriaMetrics vmauth
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=victoriametrics
+Group=victoriametrics
+ExecStart=/usr/local/bin/vmauth-prod \
+  -auth.config=/etc/victoriametrics/vmauth.yml \
+  -httpListenAddr=:8427
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

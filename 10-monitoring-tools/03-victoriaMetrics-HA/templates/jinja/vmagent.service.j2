@@ -1,0 +1,22 @@
+[Unit]
+Description=VictoriaMetrics vmagent (runs on the VIP holder only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=victoriametrics
+Group=victoriametrics
+ExecStart=/usr/local/bin/vmagent-prod \
+  -promscrape.config=/etc/victoriametrics/scrape.yml \
+{% for node in vm_host_ip %}
+  -remoteWrite.url=http://{{ node.ip }}:8428/api/v1/write \
+{% endfor %}
+  -remoteWrite.tmpDataPath=/var/lib/victoriametrics/vmagent \
+  -remoteWrite.maxDiskUsagePerURL=10737418240 \
+  -httpListenAddr=:8429
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=5

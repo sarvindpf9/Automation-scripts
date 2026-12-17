@@ -1,0 +1,19 @@
+route:
+  group_by: ['alertname']
+  group_wait: 30s
+  group_interval: 1m
+  repeat_interval: 1m
+  receiver: 'web.hook'
+
+receivers:
+  - name: 'web.hook'
+    webhook_configs:
+      - url: '<WEBHOOK_URL>'
+
+inhibit_rules:
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    # Inhibit only when alertname, dev and instance match.
+    # CAUTION: if all label names listed in `equal` are missing from both the
+    # source and target alerts, the inhibition rule still applies.
+    equal: [alertname, dev, instance]

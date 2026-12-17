@@ -1,0 +1,8 @@
+[
+{% for target in exporter_targets %}
+  {
+    "targets": [{{ (target.ip ~ ":9177") | tojson }}],
+    "labels": {"host_name": {{ target.ip | tojson }}, "cluster_name": {{ target.cluster_name | tojson }}}
+  }{{ "," if not loop.last }}
+{% endfor %}
+]
