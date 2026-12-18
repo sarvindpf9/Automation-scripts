@@ -35,3 +35,12 @@ def inventory_path() -> Path:
     """Return the representative, valid test inventory."""
 
     return Path(__file__).parent / "fixtures" / "fake-inventory.yaml"
+
+
+@pytest.fixture(autouse=True)
+def isolated_state_dir(installer: ModuleType, tmp_path: Path, monkeypatch) -> Path:
+    """Point ~/.config/vm-installer at tmp_path so no test touches the real home."""
+
+    directory = tmp_path / "home" / ".config" / "vm-installer"
+    monkeypatch.setattr(installer, "state_dir", lambda: directory)
+    return directory

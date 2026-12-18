@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from types import ModuleType
 
@@ -43,24 +44,28 @@ def test_fake_inventory_loads(
     }
 
 
-def test_identify_current_host_uses_selected_interface(
+def test_identify_current_host_discovers_matching_interface(
     installer: ModuleType,
     inventory_path: Path,
     monkeypatch,
+    caplog,
 ) -> None:
-    """The HA source address must belong to the user-selected interface."""
+    """The HA source address and interface come from vm_host_ip matching."""
 
     configuration = installer.load_configuration(inventory_path)
     monkeypatch.setattr(
         installer,
-        "interface_ipv4_addresses",
-        lambda interface_name: ("192.0.2.12",),
+        "host_interface_ipv4_addresses",
+        lambda: {"lo": ("127.0.0.1",), "ens192": ("192.0.2.12",)},
     )
 
-    host = installer.identify_current_host(configuration, "ens192")
+    with caplog.at_level(logging.INFO, logger="install-victoriametrics"):
+        host, interface_name = installer.identify_current_host(configuration)
 
     assert host.ip == "192.0.2.12"
     assert host.ha_prio == 45
+    assert interface_name == "ens192"
+    assert "Using Interface ens192 to proceed with the installation" in caplog.text
 
 
 def test_identify_current_host_rejects_non_inventory_address(
@@ -68,20 +73,44 @@ def test_identify_current_host_rejects_non_inventory_address(
     inventory_path: Path,
     monkeypatch,
 ) -> None:
-    """A selected interface without a vm_host_ip must fail clearly."""
+    """Host interfaces without a vm_host_ip match must fail clearly."""
 
     configuration = installer.load_configuration(inventory_path)
     monkeypatch.setattr(
         installer,
-        "interface_ipv4_addresses",
-        lambda interface_name: ("198.51.100.200",),
+        "host_interface_ipv4_addresses",
+        lambda: {"ens192": ("198.51.100.200",)},
     )
 
     with pytest.raises(
         installer.InstallerError,
-        match="none of the vm_host_ip addresses is configured on HA interface",
+        match="No interfaces matching the IPs provided in the vm_host_ip section",
     ):
-        installer.identify_current_host(configuration, "ens192")
+        installer.identify_current_host(configuration)
+
+
+def test_identify_current_host_rejects_multiple_matching_interfaces(
+    installer: ModuleType,
+    inventory_path: Path,
+    monkeypatch,
+) -> None:
+    """More than one matching interface is an ambiguous host configuration."""
+
+    configuration = installer.load_configuration(inventory_path)
+    monkeypatch.setattr(
+        installer,
+        "host_interface_ipv4_addresses",
+        lambda: {
+            "ens192": ("192.0.2.11",),
+            "ens224": ("192.0.2.11",),
+        },
+    )
+
+    with pytest.raises(
+        installer.InstallerError,
+        match="Multiple interfaces found with duplicate matching IP",
+    ):
+        installer.identify_current_host(configuration)
 
 
 def test_deploy_configuration_renders_every_template(

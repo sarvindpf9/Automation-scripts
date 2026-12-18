@@ -109,20 +109,45 @@ def test_atomic_write_backup_and_noop(installer: ModuleType, tmp_path: Path) -> 
     assert target.read_text(encoding="utf-8") == "two\n"
 
 
-def test_version_resolution(installer: ModuleType, monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("VM_VERSION", raising=False)
-    with pytest.raises(installer.InstallerError, match="not set"):
-        installer.resolve_vm_version(None)
-    with pytest.raises(installer.InstallerError, match="invalid"):
-        installer.resolve_vm_version("latest")
-    monkeypatch.setenv("VM_VERSION", "v1.2.3")
-    assert installer.resolve_vm_version(None) == "v1.2.3"
-    assert installer.resolve_vm_version("v9.9.9") == "v9.9.9"
+def test_component_versions_are_pinned_and_flags_removed(installer: ModuleType) -> None:
+    assert installer.VICTORIAMETRICS_VERSION.startswith("v")
+    assert installer.ALERTMANAGER_VERSION[0].isdigit()
+    assert installer.GRAFANA_VERSION[0].isdigit()
+    parser = installer.build_parser()
+    for flag in ("--vm-version", "--alertmanager-version"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "x"])
+    assert not hasattr(installer, "resolve_vm_version")
+    assert not hasattr(installer, "resolve_alertmanager_version")
 
-    monkeypatch.delenv("ALERTMANAGER_VERSION", raising=False)
-    monkeypatch.setattr(installer, "ALERTMANAGER_BINARY", tmp_path / "alertmanager")
-    with pytest.raises(installer.InstallerError, match="not installed"):
-        installer.resolve_alertmanager_version(None)
-    (tmp_path / "alertmanager").write_text("x", encoding="utf-8")
-    assert installer.resolve_alertmanager_version(None) is None
-    assert installer.resolve_alertmanager_version("0.1.2") == "0.1.2"
+
+def test_alertmanager_webhook_is_static(installer: ModuleType) -> None:
+    source = next(
+        path
+        for path, destination in installer.RESOURCE_FILES.items()
+        if destination == Path("/etc/alertmanager/alertmanager.yml")
+    )
+    text = source.read_text(encoding="utf-8")
+    assert "url: 'http://127.0.0.1:5001'" in text
+    assert "{{" not in text
+    assert installer.RELOAD_ON_CHANGE["alertmanager.yml"] == "alertmanager.service"
+    assert not hasattr(installer.Configuration, "alertmanager_webhook_url")
+
+
+def test_grafana_install_is_pinned(installer: ModuleType, monkeypatch, tmp_path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(installer, "run_command", lambda a: calls.append(list(map(str, a))))
+    monkeypatch.setattr(installer, "ensure_system_user", lambda name: None)
+    monkeypatch.setattr(installer.shutil, "copy2", lambda *a, **k: None)
+    real_path = installer.Path
+
+    class FakePath(type(real_path())):
+        def mkdir(self, *a, **k):
+            return None
+
+        def write_text(self, *a, **k):
+            return 0
+
+    monkeypatch.setattr(installer, "Path", FakePath)
+    installer.install_packages()
+    assert ["apt-get", "install", "-y", f"grafana={installer.GRAFANA_VERSION}"] in calls
